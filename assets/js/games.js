@@ -972,5 +972,7 @@ const GAMES = [
   
       {slug:"gift-unlock", name:"Gift Unlock", cat:"Puzzle", emoji:"🎁", desc:"Solve challenging puzzles by moving boxes to clear a path for gifts. This brain-training game is playable online for free on both desktop and Android devices.", license:"Playgama", source:"Playgama", thumb:"https://static.playgama.com/p-img/pg/gift-unlock/big_preview/630f67e7aa7c44a883cb02684bdc4c53_og.jpg"},
   
-      {slug:"funnyballs-2048", name:"Funny Balls 2048", cat:"Puzzle", emoji:"🎲", desc:"Merge bouncing balls to increase their values in this physics-based puzzle. Play this game online for free on your desktop, iOS, or Android device in your browser.", license:"Playgama", source:"Playgama", thumb:"https://static.playgama.com/p-img/pg/funnyballs-2048/big-preview/b10ec0e0015941229800a1f09b267c0e_og.jpg"}
+      {slug:"funnyballs-2048", name:"Funny Balls 2048", cat:"Puzzle", emoji:"🎲", desc:"Merge bouncing balls to increase their values in this physics-based puzzle. Play this game online for free on your desktop, iOS, or Android device in your browser.", license:"Playgama", source:"Playgama", thumb:"https://static.playgama.com/p-img/pg/funnyballs-2048/big-preview/b10ec0e0015941229800a1f09b267c0e_og.jpg"},
+  
+      {slug:"gravity-flip", name:"Gravity Flip", cat:"Arcade", emoji:"🔄", desc:"Flip gravity and run forever: a tiny robot sprints across two surfaces — floor and ceiling — dodging spikes and gaps while grabbing stars. One button, endless danger. How far can you get?", license:"Original", source:"AIFly Games", thumb:"/assets/thumbs/gravity-flip.jpg"}
 ];
