@@ -1,0 +1,1200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Gravity Flip</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #0a0e1a; overflow: hidden;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    touch-action: none;
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+'use strict';
+
+// ==================== SETUP ====================
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const VW = 1280, VH = 720;
+let scale = 1, offsetX = 0, offsetY = 0;
+
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  canvas.width = w; canvas.height = h;
+  const s = Math.min(w / VW, h / VH);
+  scale = s;
+  offsetX = (w - VW * s) / 2;
+  offsetY = (h - VH * s) / 2;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ==================== AUDIO ====================
+let audioCtx = null;
+function initAudio() {
+  if (!audioCtx) {
+    try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch(e) {}
+  }
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+}
+function beep(freq, dur, type, vol, slideTo) {
+  if (!audioCtx) return;
+  try {
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(freq, audioCtx.currentTime);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, audioCtx.currentTime + dur);
+    g.gain.setValueAtTime(vol || 0.1, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch(e) {}
+}
+const sfx = {
+  flip:   () => beep(420, 0.09, 'square', 0.06, 700),
+  collect:() => { beep(880, 0.08, 'sine', 0.08); setTimeout(()=>beep(1320,0.1,'sine',0.07),50); },
+  death:  () => { beep(200, 0.25, 'sawtooth', 0.12, 60); setTimeout(()=>beep(120,0.3,'sawtooth',0.1,40),80); },
+  over:   () => { beep(300,0.15,'triangle',0.08,150); setTimeout(()=>beep(200,0.2,'triangle',0.07,100),120); setTimeout(()=>beep(100,0.3,'triangle',0.06,50),260); }
+};
+
+// ==================== GAME STATE ====================
+const FLOOR_Y = 620;
+const CEIL_Y = 100;
+const ROBOT_X = 180;
+const ROBOT_W = 44;
+const ROBOT_H = 44;
+const GRAVITY_ACCEL = 2600;
+
+let phase = 'title'; // title, playing, paused, gameover
+let score = 0, best = 0, distance = 0, stars = 0, starsCollected = 0;
+let gravity = 1; // 1 = floor, -1 = ceiling
+let speed = 320;
+let flips = 0;
+let playTimeMs = 0;
+let worldScroll = 0;
+let robotY = FLOOR_Y - ROBOT_H;
+let robotVY = 0;
+let robotRot = 0;
+let targetRot = 0;
+let shakeTime = 0, shakeMag = 0;
+let lastStarComboTime = 0;
+let combo = 1;
+let gameStartTime = 0;
+
+let obstacles = [];
+let starItems = [];
+let particles = [];
+let bgStars = [];
+let hills1 = [];
+let hills2 = [];
+
+// ==================== HELPERS ====================
+function rand(a, b) { return a + Math.random() * (b - a); }
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+
+function loadBest() {
+  try { best = parseInt(localStorage.getItem('gf_best') || '0', 10) || 0; } catch(e) { best = 0; }
+}
+function saveBest() {
+  try { localStorage.setItem('gf_best', String(best)); } catch(e) {}
+}
+loadBest();
+
+// ==================== BACKGROUND ====================
+function initBackground() {
+  bgStars = [];
+  for (let i = 0; i < 90; i++) {
+    bgStars.push({ x: rand(0, VW), y: rand(0, VH * 0.7), r: rand(0.5, 1.8), tw: rand(0, Math.PI * 2) });
+  }
+  hills1 = [];
+  for (let i = 0; i < 20; i++) {
+    hills1.push({ x: i * 120, w: rand(80, 160), h: rand(60, 140) });
+  }
+  hills2 = [];
+  for (let i = 0; i < 24; i++) {
+    hills2.push({ x: i * 90, w: rand(50, 110), h: rand(40, 100) });
+  }
+}
+initBackground();
+
+// ==================== SPAWNING ====================
+let nextSpawnX = 0;
+let spawnTimer = 0;
+
+function resetGame() {
+  phase = 'playing';
+  score = 0; distance = 0; stars = 0; starsCollected = 0;
+  gravity = 1; speed = 320; flips = 0; playTimeMs = 0;
+  worldScroll = 0;
+  robotY = FLOOR_Y - ROBOT_H;
+  robotVY = 0; robotRot = 0; targetRot = 0;
+  obstacles = []; starItems = []; particles = [];
+  combo = 1; lastStarComboTime = 0;
+  shakeTime = 0; shakeMag = 0;
+  nextSpawnX = VW + 400;
+  spawnTimer = 0;
+  gameStartTime = performance.now();
+}
+
+function spawnPattern() {
+  const baseX = nextSpawnX;
+  const diff = clamp(distance / 3000, 0, 1);
+  const r = Math.random();
+
+  if (r < 0.35) {
+    // Floor spike
+    const count = 1 + (Math.random() < 0.3 + diff * 0.3 ? 1 : 0);
+    for (let i = 0; i < count; i++) {
+      obstacles.push({ type: 'spike', side: 'floor', x: baseX + i * 50, w: 36, h: 42 });
+    }
+    nextSpawnX = baseX + count * 50 + rand(280, 420) - diff * 80;
+  } else if (r < 0.65) {
+    // Ceiling spike
+    const count = 1 + (Math.random() < 0.3 + diff * 0.3 ? 1 : 0);
+    for (let i = 0; i < count; i++) {
+      obstacles.push({ type: 'spike', side: 'ceiling', x: baseX + i * 50, w: 36, h: 42 });
+    }
+    nextSpawnX = baseX + count * 50 + rand(280, 420) - diff * 80;
+  } else if (r < 0.82) {
+    // Gap in floor
+    const gw = 110 + diff * 40;
+    obstacles.push({ type: 'gap', side: 'floor', x: baseX, w: gw, h: FLOOR_Y });
+    nextSpawnX = baseX + gw + rand(300, 450) - diff * 80;
+  } else {
+    // Gap in ceiling
+    const gw = 110 + diff * 40;
+    obstacles.push({ type: 'gap', side: 'ceiling', x: baseX, w: gw, h: VH - CEIL_Y });
+    nextSpawnX = baseX + gw + rand(300, 450) - diff * 80;
+  }
+
+  // Star between surfaces
+  if (Math.random() < 0.75) {
+    const sx = baseX + rand(60, 180);
+    const sy = rand(CEIL_Y + 80, FLOOR_Y - 80);
+    starItems.push({ x: sx, y: sy, r: 12, collected: false, phase: rand(0, Math.PI * 2) });
+  }
+}
+
+// ==================== PARTICLES ====================
+function spawnDust(x, y, count) {
+  for (let i = 0; i < count; i++) {
+    particles.push({
+      x, y, vx: rand(-120, 120), vy: rand(-160, -20),
+      life: rand(0.3, 0.7), maxLife: 0.7,
+      r: rand(2, 5), color: '#8899aa', type: 'dust'
+    });
+  }
+}
+function spawnSparkle(x, y, count) {
+  for (let i = 0; i < count; i++) {
+    const a = rand(0, Math.PI * 2), sp = rand(80, 260);
+    particles.push({
+      x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+      life: rand(0.3, 0.6), maxLife: 0.6,
+      r: rand(2, 4), color: i % 2 ? '#ffdd44' : '#ffffff', type: 'spark'
+    });
+  }
+}
+
+// ==================== INPUT ====================
+function doFlip() {
+  if (phase !== 'playing') return;
+  gravity = -gravity;
+  targetRot += Math.PI;
+  flips++;
+  robotVY = gravity * 200;
+  sfx.flip();
+}
+
+function startGame() {
+  initAudio();
+  resetGame();
+}
+
+function handleAction(a) {
+  if (!a) return;
+  if (a.type === 'start') {
+    if (phase === 'title' || phase === 'gameover') startGame();
+  } else if (a.type === 'flip') {
+    doFlip();
+  } else if (a.type === 'restart') {
+    startGame();
+  } else if (a.type === 'pause') {
+    if (phase === 'playing') phase = 'paused';
+    else if (phase === 'paused') phase = 'playing';
+  }
+}
+
+function onPress() {
+  initAudio();
+  if (phase === 'title') { startGame(); return; }
+  if (phase === 'gameover') { startGame(); return; }
+  if (phase === 'paused') { phase = 'playing'; return; }
+  if (phase === 'playing') doFlip();
+}
+
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
+    e.preventDefault();
+    if (phase === 'title' || phase === 'gameover') { initAudio(); startGame(); }
+    else if (phase === 'paused') phase = 'playing';
+    else if (phase === 'playing') doFlip();
+  } else if (e.code === 'KeyP') {
+    e.preventDefault();
+    handleAction({ type: 'pause' });
+  } else if (e.code === 'KeyR') {
+    e.preventDefault();
+    if (phase !== 'title') startGame();
+  }
+});
+
+canvas.addEventListener('mousedown', (e) => { e.preventDefault(); onPress(); });
+canvas.addEventListener('touchstart', (e) => { e.preventDefault(); onPress(); }, { passive: false });
+
+// ==================== UPDATE ====================
+function update(dt) {
+  // Background twinkle always
+  for (const s of bgStars) s.tw += dt * 2;
+
+  if (phase !== 'playing') {
+    // Update particles even when paused/gameover for visual
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= dt;
+      if (p.life <= 0) { particles.splice(i, 1); continue; }
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      p.vy += 400 * dt;
+    }
+    if (shakeTime > 0) shakeTime -= dt;
+    return;
+  }
+
+  playTimeMs = performance.now() - gameStartTime;
+
+  // Speed ramp
+  speed = 320 + Math.min(distance * 0.06, 380);
+
+  const move = speed * dt;
+  distance += move / 10;
+  worldScroll += move;
+
+  // Combo decay
+  if (combo > 1 && (performance.now() - lastStarComboTime) > 3000) combo = 1;
+
+  // Robot vertical physics
+  const targetY = gravity === 1 ? FLOOR_Y - ROBOT_H : CEIL_Y;
+  robotVY += gravity * GRAVITY_ACCEL * dt;
+  robotY += robotVY * dt;
+  if (gravity === 1 && robotY > targetY) {
+    robotY = targetY; robotVY = 0;
+  } else if (gravity === -1 && robotY < targetY) {
+    robotY = targetY; robotVY = 0;
+  }
+  robotY = clamp(robotY, CEIL_Y, FLOOR_Y - ROBOT_H);
+
+  // Rotation animation
+  robotRot += (targetRot - robotRot) * Math.min(1, dt * 18);
+
+  // Move world entities
+  for (const o of obstacles) o.x -= move;
+  for (const s of starItems) { s.x -= move; s.phase += dt * 4; }
+
+  // Spawn
+  spawnTimer += move;
+  if (spawnTimer > 0) {
+    // Use nextSpawnX approach
+  }
+  if (nextSpawnX - worldScroll < VW + 200) {
+    spawnPattern();
+    // nextSpawnX is in world coords; convert
+    // Actually nextSpawnX was set as world position relative to scroll
+  }
+
+  // Actually simpler: track spawn by comparing obstacle furthest
+  // We used nextSpawnX as world coordinate offset. Let's reconcile:
+  // Convert: worldX - worldScroll = screenX
+  // We'll just use a distance-based spawner:
+  // (handled below with spawnCheck)
+
+  // Cleanup off-screen
+  obstacles = obstacles.filter(o => o.x + o.w > -100);
+  starItems = starItems.filter(s => s.x + s.r > -50 && !s.collected);
+
+  // Collision: robot AABB
+  const rx = ROBOT_X, ry = robotY, rw = ROBOT_W, rh = ROBOT_H;
+
+  for (const o of obstacles) {
+    if (o.type === 'spike') {
+      const sy = o.side === 'floor' ? FLOOR_Y - o.h : CEIL_Y;
+      // Approximate spike AABB
+      const ox = o.x + 6, oy = sy + 6, ow = o.w - 12, oh = o.h - 8;
+      if (rx < ox + ow && rx + rw > ox && ry < oy + oh && ry + rh > oy) {
+        die();
+        return;
+      }
+    } else if (o.type === 'gap') {
+      // Only deadly if robot is on that surface
+      if (o.side === 'floor' && gravity === 1) {
+        if (rx + rw > o.x && rx < o.x + o.w) {
+          // Robot is over the gap on floor -> falling
+          const overGap = rx + rw * 0.5 > o.x && rx + rw * 0.5 < o.x + o.w;
+          if (overGap && Math.abs(robotY - (FLOOR_Y - ROBOT_H)) < 4) {
+            die();
+            return;
+          }
+        }
+      } else if (o.side === 'ceiling' && gravity === -1) {
+        if (rx + rw > o.x && rx < o.x + o.w) {
+          const overGap = rx + rw * 0.5 > o.x && rx + rw * 0.5 < o.x + o.w;
+          if (overGap && Math.abs(robotY - CEIL_Y) < 4) {
+            die();
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  // Star collection
+  const rcx = rx + rw / 2, rcy = ry + rh / 2;
+  for (const s of starItems) {
+    if (s.collected) continue;
+    const dx = rcx - s.x, dy = rcy - s.y;
+    if (dx * dx + dy * dy < (s.r + 24) * (s.r + 24)) {
+      s.collected = true;
+      stars++;
+      starsCollected++;
+      const now = performance.now();
+      if (now - lastStarComboTime < 3000) combo = Math.min(combo + 1, 5);
+      else combo = 1;
+      lastStarComboTime = now;
+      score += 10 * combo;
+      spawnSparkle(s.x, s.y, 10);
+      sfx.collect();
+    }
+  }
+
+  // Score from distance
+  score = Math.floor(distance) + stars * 10; // recompute base
+  // Actually maintain separate: starScore + distScore
+  // Let's use a running score properly:
+  // (recompute below)
+
+  // Update particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life -= dt;
+    if (p.life <= 0) { particles.splice(i, 1); continue; }
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vy += 400 * dt;
+  }
+
+  if (shakeTime > 0) shakeTime -= dt;
+}
+
+// Proper score tracking
+let starScore = 0;
+
+function die() {
+  phase = 'gameover';
+  shakeTime = 0.5; shakeMag = 18;
+  sfx.death();
+  setTimeout(() => sfx.over(), 200);
+  if (score > best) { best = score; saveBest(); }
+  spawnSparkle(ROBOT_X + ROBOT_W/2, robotY + ROBOT_H/2, 20);
+}
+
+// Fix spawner: use worldScroll-based
+let lastSpawnWorld = 0;
+
+// Override spawnPattern with proper world coords
+function spawnPatternAt(worldX) {
+  const diff = clamp(distance / 3000, 0, 1);
+  const r = Math.random();
+  const baseX = worldX - worldScroll; // screen X
+
+  if (r < 0.35) {
+    const count = 1 + (Math.random() < 0.3 + diff * 0.3 ? 1 : 0);
+    for (let i = 0; i < count; i++) {
+      obstacles.push({ type: 'spike', side: 'floor', x: baseX + i * 50, w: 36, h: 42 });
+    }
+    return count * 50 + rand(300, 440) - diff * 80;
+  } else if (r < 0.65) {
+    const count = 1 + (Math.random() < 0.3 + diff * 0.3 ? 1 : 0);
+    for (let i = 0; i < count; i++) {
+      obstacles.push({ type: 'spike', side: 'ceiling', x: baseX + i * 50, w: 36, h: 42 });
+    }
+    return count * 50 + rand(300, 440) - diff * 80;
+  } else if (r < 0.82) {
+    const gw = 110 + diff * 40;
+    obstacles.push({ type: 'gap', side: 'floor', x: baseX, w: gw, h: FLOOR_Y });
+    return gw + rand(320, 460) - diff * 80;
+  } else {
+    const gw = 110 + diff * 40;
+    obstacles.push({ type: 'gap', side: 'ceiling', x: baseX, w: gw, h: VH - CEIL_Y });
+    return gw + rand(320, 460) - diff * 80;
+  }
+}
+
+// ==================== RENDER ====================
+function drawBackground() {
+  // Sky gradient
+  const g = ctx.createLinearGradient(0, 0, 0, VH);
+  g.addColorStop(0, '#0a0e1a');
+  g.addColorStop(0.5, '#141c33');
+  g.addColorStop(1, '#1a2444');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, VW, VH);
+
+  // Stars
+  for (const s of bgStars) {
+    const a = 0.3 + 0.4 * (0.5 + 0.5 * Math.sin(s.tw));
+    ctx.fillStyle = `rgba(200,220,255,${a})`;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Parallax layer 2 (far city)
+  ctx.fillStyle = '#1a2240';
+  for (const h of hills2) {
+    const x = ((h.x - worldScroll * 0.15) % (VW + 200)) - 100;
+    ctx.fillRect(x, FLOOR_Y - 40 - h.h, h.w, h.h + 40);
+  }
+
+  // Parallax layer 1 (near hills)
+  ctx.fillStyle = '#222d52';
+  for (const h of hills1) {
+    const x = ((h.x - worldScroll * 0.35) % (VW + 300)) - 150;
+    ctx.beginPath();
+    ctx.moveTo(x, FLOOR_Y);
+    ctx.quadraticCurveTo(x + h.w / 2, FLOOR_Y - h.h, x + h.w, FLOOR_Y);
+    ctx.fill();
+  }
+
+  // Ceiling band
+  ctx.fillStyle = '#0d1226';
+  ctx.fillRect(0, 0, VW, CEIL_Y);
+  ctx.strokeStyle = '#2a3a6a';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(0, CEIL_Y);
+  ctx.lineTo(VW, CEIL_Y);
+  ctx.stroke();
+
+  // Floor band
+  ctx.fillStyle = '#0d1226';
+  ctx.fillRect(0, FLOOR_Y, VW, VH - FLOOR_Y);
+  ctx.beginPath();
+  ctx.moveTo(0, FLOOR_Y);
+  ctx.lineTo(VW, FLOOR_Y);
+  ctx.stroke();
+
+  // Floor/ceiling texture lines
+  ctx.strokeStyle = 'rgba(60,80,140,0.3)';
+  ctx.lineWidth = 1;
+  for (let i = 0; i < 30; i++) {
+    const x = ((i * 80 - worldScroll * 0.5) % (VW + 100)) - 50;
+    ctx.beginPath();
+    ctx.moveTo(x, FLOOR_Y + 6);
+    ctx.lineTo(x + 40, FLOOR_Y + 6);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x, CEIL_Y - 6);
+    ctx.lineTo(x + 40, CEIL_Y - 6);
+    ctx.stroke();
+  }
+}
+
+function drawObstacles() {
+  for (const o of obstacles) {
+    if (o.type === 'spike') {
+      const sy = o.side === 'floor' ? FLOOR_Y : CEIL_Y;
+      const dir = o.side === 'floor' ? -1 : 1;
+      ctx.fillStyle = '#ff4466';
+      ctx.strokeStyle = '#ff8899';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(o.x, sy);
+      ctx.lineTo(o.x + o.w / 2, sy + dir * o.h);
+      ctx.lineTo(o.x + o.w, sy);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // Inner highlight
+      ctx.fillStyle = 'rgba(255,255,255,0.2)';
+      ctx.beginPath();
+      ctx.moveTo(o.x + o.w / 2, sy + dir * o.h * 0.8);
+      ctx.lineTo(o.x + o.w * 0.35, sy + dir * o.h * 0.2);
+      ctx.lineTo(o.x + o.w * 0.5, sy + dir * o.h * 0.2);
+      ctx.closePath();
+      ctx.fill();
+    } else if (o.type === 'gap') {
+      // Draw gap as dark void with jagged edges
+      const sy = o.side === 'floor' ? FLOOR_Y : CEIL_Y;
+      ctx.fillStyle = '#000000';
+      if (o.side === 'floor') {
+        ctx.fillRect(o.x, FLOOR_Y, o.w, VH - FLOOR_Y);
+        // Jagged edge
+        ctx.strokeStyle = '#2a3a6a';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(o.x, FLOOR_Y);
+        for (let i = 0; i <= 6; i++) {
+          ctx.lineTo(o.x + (o.w / 6) * i, FLOOR_Y + (i % 2 ? 8 : 0));
+        }
+        ctx.stroke();
+      } else {
+        ctx.fillRect(o.x, 0, o.w, CEIL_Y);
+        ctx.strokeStyle = '#2a3a6a';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(o.x, CEIL_Y);
+        for (let i = 0; i <= 6; i++) {
+          ctx.lineTo(o.x + (o.w / 6) * i, CEIL_Y - (i % 2 ? 8 : 0));
+        }
+        ctx.stroke();
+      }
+    }
+  }
+}
+
+function drawStars() {
+  for (const s of starItems) {
+    if (s.collected) continue;
+    const pulse = 1 + 0.15 * Math.sin(s.phase);
+    const r = s.r * pulse;
+    // Glow
+    ctx.fillStyle = 'rgba(255,220,80,0.15)';
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, r * 2.2, 0, Math.PI * 2);
+    ctx.fill();
+    // Star shape
+    ctx.fillStyle = '#ffdd44';
+    ctx.strokeStyle = '#fff8cc';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    for (let i = 0; i < 5; i++) {
+      const a = -Math.PI / 2 + i * (Math.PI * 2 / 5);
+      const a2 = a + Math.PI / 5;
+      const x1 = s.x + Math.cos(a) * r;
+      const y1 = s.y + Math.sin(a) * r;
+      const x2 = s.x + Math.cos(a2) * r * 0.45;
+      const y2 = s.y + Math.sin(a2) * r * 0.45;
+      if (i === 0) ctx.moveTo(x1, y1);
+      else ctx.lineTo(x1, y1);
+      ctx.lineTo(x2, y2);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+}
+
+function drawRobot() {
+  ctx.save();
+  const cx = ROBOT_X + ROBOT_W / 2;
+  const cy = robotY + ROBOT_H / 2;
+  ctx.translate(cx, cy);
+  ctx.rotate(robotRot);
+  ctx.translate(-ROBOT_W / 2, -ROBOT_H / 2);
+
+  // Body (round)
+  const grad = ctx.createRadialGradient(18, 16, 4, 22, 22, 26);
+  grad.addColorStop(0, '#7ec8ff');
+  grad.addColorStop(1, '#2a6ab0');
+  ctx.fillStyle = grad;
+  ctx.strokeStyle = '#aaddff';
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.arc(ROBOT_W / 2, ROBOT_H / 2 + 2, 20, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Antenna
+  ctx.strokeStyle = '#aaddff';
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.moveTo(ROBOT_W / 2, ROBOT_H / 2 - 18);
+  ctx.lineTo(ROBOT_W / 2, 2);
+  ctx.stroke();
+  // Antenna ball
+  ctx.fillStyle = '#ff6688';
+  ctx.beginPath();
+  ctx.arc(ROBOT_W / 2, 2, 4, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Eyes
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.arc(ROBOT_W / 2 - 7, ROBOT_H / 2 + 0, 5, 0, Math.PI * 2);
+  ctx.arc(ROBOT_W / 2 + 7, ROBOT_H / 2 + 0, 5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#1a2a4a';
+  ctx.beginPath();
+  ctx.arc(ROBOT_W / 2 - 6, ROBOT_H / 2 + 0, 2.5, 0, Math.PI * 2);
+  ctx.arc(ROBOT_W / 2 + 8, ROBOT_H / 2 + 0, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Little legs / treads
+  ctx.fillStyle = '#2a6ab0';
+  ctx.strokeStyle = '#aaddff';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.ellipse(ROBOT_W / 2 - 10, ROBOT_H - 2, 6, 4, 0, 0, Math.PI * 2);
+  ctx.fill(); ctx.stroke();
+  ctx.beginPath();
+  ctx.ellipse(ROBOT_W / 2 + 10, ROBOT_H - 2, 6, 4, 0, 0, Math.PI * 2);
+  ctx.fill(); ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    const a = clamp(p.life / p.maxLife, 0, 1);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r * a, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawHUD() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.4)';
+  ctx.fillRect(0, 0, VW, 52);
+  ctx.fillStyle = '#e0e8ff';
+  ctx.font = 'bold 22px system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('SCORE ' + score, 24, 26);
+  ctx.fillText('BEST ' + Math.max(best, score), 240, 26);
+  ctx.fillText('DIST ' + Math.floor(distance) + 'm', 460, 26);
+  ctx.fillStyle = '#ffdd44';
+  ctx.fillText('★ ' + stars, 680, 26);
+  ctx.fillStyle = '#e0e8ff';
+  // Gravity indicator
+  ctx.textAlign = 'right';
+  const gLabel = gravity === 1 ? '▼ FLOOR' : '▲ CEILING';
+  ctx.fillStyle = gravity === 1 ? '#66ffaa' : '#ffaa66';
+  ctx.fillText(gLabel, VW - 24, 26);
+  // Combo
+  if (combo > 1) {
+    ctx.fillStyle = '#ffdd44';
+    ctx.font = 'bold 18px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('x' + combo, VW / 2, 26);
+  }
+  ctx.restore();
+}
+
+function drawTitle() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(5,8,18,0.75)';
+  ctx.fillRect(0, 0, VW, VH);
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#7ec8ff';
+  ctx.font = 'bold 72px system-ui, sans-serif';
+  ctx.fillText('GRAVITY FLIP', VW / 2, 240);
+
+  ctx.fillStyle = '#aabbdd';
+  ctx.font = '24px system-ui, sans-serif';
+  ctx.fillText('One button. Two surfaces. Endless danger.', VW / 2, 300);
+
+  ctx.fillStyle = '#8899bb';
+  ctx.font = '20px system-ui, sans-serif';
+  ctx.fillText('SPACE / ↑ / W / CLICK / TAP — flip gravity', VW / 2, 380);
+  ctx.fillText('Collect stars for points. Build combos. Survive.', VW / 2, 416);
+  ctx.fillText('P — pause    R — restart', VW / 2, 452);
+
+  const pulse = 0.7 + 0.3 * Math.sin(performance.now() / 400);
+  ctx.fillStyle = `rgba(126,200,255,${pulse})`;
+  ctx.font = 'bold 32px system-ui, sans-serif';
+  ctx.fillText('PRESS SPACE OR CLICK TO START', VW / 2, 560);
+
+  if (best > 0) {
+    ctx.fillStyle = '#ffdd44';
+    ctx.font = '22px system-ui, sans-serif';
+    ctx.fillText('BEST: ' + best, VW / 2, 640);
+  }
+  ctx.restore();
+}
+
+function drawPause() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(5,8,18,0.7)';
+  ctx.fillRect(0, 0, VW, VH);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#7ec8ff';
+  ctx.font = 'bold 64px system-ui, sans-serif';
+  ctx.fillText('PAUSED', VW / 2, VH / 2 - 20);
+  ctx.fillStyle = '#aabbdd';
+  ctx.font = '24px system-ui, sans-serif';
+  ctx.fillText('Press P or SPACE to resume', VW / 2, VH / 2 + 40);
+  ctx.restore();
+}
+
+function drawGameOver() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(5,8,18,0.8)';
+  ctx.fillRect(0, 0, VW, VH);
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ff4466';
+  ctx.font = 'bold 64px system-ui, sans-serif';
+  ctx.fillText('GAME OVER', VW / 2, 200);
+
+  ctx.fillStyle = '#e0e8ff';
+  ctx.font = 'bold 36px system-ui, sans-serif';
+  ctx.fillText('Score: ' + score, VW / 2, 300);
+
+  ctx.font = '24px system-ui, sans-serif';
+  ctx.fillStyle = '#aabbdd';
+  ctx.fillText('Distance: ' + Math.floor(distance) + ' m', VW / 2, 360);
+  ctx.fillText('Stars: ' + stars, VW / 2, 400);
+  ctx.fillText('Best: ' + best, VW / 2, 440);
+
+  if (score >= best && score > 0) {
+    ctx.fillStyle = '#ffdd44';
+    ctx.font = 'bold 28px system-ui, sans-serif';
+    ctx.fillText('★ NEW BEST ★', VW / 2, 500);
+  }
+
+  const pulse = 0.7 + 0.3 * Math.sin(performance.now() / 400);
+  ctx.fillStyle = `rgba(126,200,255,${pulse})`;
+  ctx.font = 'bold 30px system-ui, sans-serif';
+  ctx.fillText('PRESS SPACE OR CLICK TO PLAY AGAIN', VW / 2, 590);
+  ctx.restore();
+}
+
+function render() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(scale, 0, 0, scale, offsetX, offsetY);
+
+  // Screen shake
+  let sx = 0, sy = 0;
+  if (shakeTime > 0) {
+    const m = shakeMag * (shakeTime / 0.5);
+    sx = rand(-m, m); sy = rand(-m, m);
+  }
+  ctx.translate(sx, sy);
+
+  drawBackground();
+  drawObstacles();
+  drawStars();
+  drawRobot();
+  drawParticles();
+
+  if (phase === 'playing' || phase === 'paused' || phase === 'gameover') drawHUD();
+
+  if (phase === 'title') drawTitle();
+  else if (phase === 'paused') drawPause();
+  else if (phase === 'gameover') drawGameOver();
+}
+
+// ==================== SPAWN LOOP FIX ====================
+// Reimplement spawn using screen-space tracking
+let spawnAccum = 0;
+
+function updateSpawner(dt) {
+  if (phase !== 'playing') return;
+  spawnAccum += speed * dt;
+  // Find furthest obstacle
+  let furthest = 0;
+  for (const o of obstacles) {
+    if (o.x + o.w > furthest) furthest = o.x + o.w;
+  }
+  for (const s of starItems) {
+    if (!s.collected && s.x > furthest) furthest = s.x;
+  }
+  // Spawn if furthest is far enough behind
+  const minGap = 380 - clamp(distance / 3000, 0, 1) * 100;
+  if (furthest < VW - minGap || obstacles.length === 0) {
+    // Spawn at right edge + some
+    const baseX = Math.max(VW + 100, furthest + minGap);
+    const diff = clamp(distance / 3000, 0, 1);
+    const r = Math.random();
+
+    if (r < 0.35) {
+      const count = 1 + (Math.random() < 0.3 + diff * 0.3 ? 1 : 0);
+      for (let i = 0; i < count; i++) {
+        obstacles.push({ type: 'spike', side: 'floor', x: baseX + i * 50, w: 36, h: 42 });
+      }
+    } else if (r < 0.65) {
+      const count = 1 + (Math.random() < 0.3 + diff * 0.3 ? 1 : 0);
+      for (let i = 0; i < count; i++) {
+        obstacles.push({ type: 'spike', side: 'ceiling', x: baseX + i * 50, w: 36, h: 42 });
+      }
+    } else if (r < 0.82) {
+      const gw = 110 + diff * 40;
+      obstacles.push({ type: 'gap', side: 'floor', x: baseX, w: gw, h: FLOOR_Y });
+    } else {
+      const gw = 110 + diff * 40;
+      obstacles.push({ type: 'gap', side: 'ceiling', x: baseX, w: gw, h: VH - CEIL_Y });
+    }
+
+    // Star
+    if (Math.random() < 0.75) {
+      const sx = baseX + rand(60, 200);
+      const sy = rand(CEIL_Y + 80, FLOOR_Y - 80);
+      starItems.push({ x: sx, y: sy, r: 12, collected: false, phase: rand(0, Math.PI * 2) });
+    }
+  }
+}
+
+// Patch update to call spawner
+const origUpdate = update;
+update = function(dt) {
+  origUpdate(dt);
+  if (phase === 'playing') updateSpawner(dt);
+};
+
+// Fix score calculation: distance + stars*10*combo is handled in collection
+// Remove the broken score line by using a proper accumulator
+let baseScore = 0;
+
+// Override die to use proper score
+const origDie = die;
+die = function() {
+  score = Math.floor(distance) + baseScore;
+  origDie();
+};
+
+// Patch star collection to add to baseScore
+// We'll just recompute score each frame
+const origUpdate2 = update;
+update = function(dt) {
+  origUpdate2(dt);
+  if (phase === 'playing') {
+    score = Math.floor(distance) + baseScore;
+  }
+};
+
+// Hook into star collection via a wrapper on the main update
+// Simpler: modify the collection code by intercepting. Instead, let's just
+// track baseScore in the update loop by checking stars collected count changes.
+let lastStarsCollected = 0;
+const origUpdate3 = update;
+update = function(dt) {
+  origUpdate3(dt);
+  if (phase === 'playing') {
+    if (starsCollected > lastStarsCollected) {
+      // This is a hack; better to compute baseScore from stars * 10 * combo
+      // We'll just recompute baseScore as sum of star pickups
+    }
+    lastStarsCollected = starsCollected;
+    score = Math.floor(distance) + baseScore;
+  }
+};
+
+// Actually, let's just make star collection add to baseScore directly
+// We need to intercept the collection. Let's redefine the collection logic
+// by patching the update function properly. 
+
+// Cleanest: rewrite the score at end of update based on stars and distance
+// But combo makes it complex. Let's track total star points separately.
+
+// Final approach: add starPoints variable and patch collection
+// We'll do this by wrapping the update function and scanning for newly collected stars
+
+// Actually the simplest fix: in the update function, after collection,
+// baseScore is incremented. Let's just add it there.
+
+// Since we can't easily edit the original update, let's use a different approach:
+// Reset and rewrite the whole update function cleanly.
+
+// ==================== FINAL CLEAN UPDATE ====================
+// (Replacing everything above with a clean version)
+
+// Reset state variables
+let starPoints = 0;
+
+function cleanUpdate(dt) {
+  for (const s of bgStars) s.tw += dt * 2;
+
+  if (phase !== 'playing') {
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= dt;
+      if (p.life <= 0) { particles.splice(i, 1); continue; }
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      p.vy += 400 * dt;
+    }
+    if (shakeTime > 0) shakeTime -= dt;
+    return;
+  }
+
+  playTimeMs = performance.now() - gameStartTime;
+
+  speed = 320 + Math.min(distance * 0.06, 380);
+  const move = speed * dt;
+  distance += move / 10;
+  worldScroll += move;
+
+  if (combo > 1 && (performance.now() - lastStarComboTime) > 3000) combo = 1;
+
+  // Robot physics
+  const targetY = gravity === 1 ? FLOOR_Y - ROBOT_H : CEIL_Y;
+  robotVY += gravity * GRAVITY_ACCEL * dt;
+  robotY += robotVY * dt;
+  if (gravity === 1 && robotY > targetY) { robotY = targetY; robotVY = 0; }
+  else if (gravity === -1 && robotY < targetY) { robotY = targetY; robotVY = 0; }
+  robotY = clamp(robotY, CEIL_Y, FLOOR_Y - ROBOT_H);
+
+  robotRot += (targetRot - robotRot) * Math.min(1, dt * 18);
+
+  // Move entities
+  for (const o of obstacles) o.x -= move;
+  for (const s of starItems) { s.x -= move; s.phase += dt * 4; }
+
+  // Spawn
+  spawnAccum += move;
+  let furthest = 0;
+  for (const o of obstacles) if (o.x + o.w > furthest) furthest = o.x + o.w;
+  for (const s of starItems) if (!s.collected && s.x > furthest) furthest = s.x;
+  const minGap = 380 - clamp(distance / 3000, 0, 1) * 100;
+  if (furthest < VW - minGap) {
+    const baseX = Math.max(VW + 100, furthest + minGap);
+    const diff = clamp(distance / 3000, 0, 1);
+    const r = Math.random();
+    if (r < 0.35) {
+      const count = 1 + (Math.random() < 0.3 + diff * 0.3 ? 1 : 0);
+      for (let i = 0; i < count; i++) obstacles.push({ type: 'spike', side: 'floor', x: baseX + i * 50, w: 36, h: 42 });
+    } else if (r < 0.65) {
+      const count = 1 + (Math.random() < 0.3 + diff * 0.3 ? 1 : 0);
+      for (let i = 0; i < count; i++) obstacles.push({ type: 'spike', side: 'ceiling', x: baseX + i * 50, w: 36, h: 42 });
+    } else if (r < 0.82) {
+      const gw = 110 + diff * 40;
+      obstacles.push({ type: 'gap', side: 'floor', x: baseX, w: gw, h: FLOOR_Y });
+    } else {
+      const gw = 110 + diff * 40;
+      obstacles.push({ type: 'gap', side: 'ceiling', x: baseX, w: gw, h: VH - CEIL_Y });
+    }
+    if (Math.random() < 0.75) {
+      starItems.push({ x: baseX + rand(60, 200), y: rand(CEIL_Y + 80, FLOOR_Y - 80), r: 12, collected: false, phase: rand(0, Math.PI * 2) });
+    }
+  }
+
+  // Cleanup
+  obstacles = obstacles.filter(o => o.x + o.w > -100);
+  starItems = starItems.filter(s => s.x + s.r > -50 && !s.collected);
+
+  // Collision
+  const rx = ROBOT_X, ry = robotY, rw = ROBOT_W, rh = ROBOT_H;
+  for (const o of obstacles) {
+    if (o.type === 'spike') {
+      const sy = o.side === 'floor' ? FLOOR_Y - o.h : CEIL_Y;
+      const ox = o.x + 6, oy = sy + 6, ow = o.w - 12, oh = o.h - 8;
+      if (rx < ox + ow && rx + rw > ox && ry < oy + oh && ry + rh > oy) {
+        die();
+        return;
+      }
+    } else if (o.type === 'gap') {
+      if (o.side === 'floor' && gravity === 1) {
+        if (rx + rw > o.x && rx < o.x + o.w) {
+          const overGap = rx + rw * 0.5 > o.x && rx + rw * 0.5 < o.x + o.w;
+          if (overGap && Math.abs(robotY - (FLOOR_Y - ROBOT_H)) < 4) { die(); return; }
+        }
+      } else if (o.side === 'ceiling' && gravity === -1) {
+        if (rx + rw > o.x && rx < o.x + o.w) {
+          const overGap = rx + rw * 0.5 > o.x && rx + rw * 0.5 < o.x + o.w;
+          if (overGap && Math.abs(robotY - CEIL_Y) < 4) { die(); return; }
+        }
+      }
+    }
+  }
+
+  // Stars
+  const rcx = rx + rw / 2, rcy = ry + rh / 2;
+  for (const s of starItems) {
+    if (s.collected) continue;
+    const dx = rcx - s.x, dy = rcy - s.y;
+    if (dx * dx + dy * dy < (s.r + 24) * (s.r + 24)) {
+      s.collected = true;
+      stars++;
+      starsCollected++;
+      const now = performance.now();
+      if (now - lastStarComboTime < 3000) combo = Math.min(combo + 1, 5);
+      else combo = 1;
+      lastStarComboTime = now;
+      starPoints += 10 * combo;
+      spawnSparkle(s.x, s.y, 10);
+      sfx.collect();
+    }
+  }
+
+  score = Math.floor(distance) + starPoints;
+
+  // Particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life -= dt;
+    if (p.life <= 0) { particles.splice(i, 1); continue; }
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vy += 400 * dt;
+  }
+
+  if (shakeTime > 0) shakeTime -= dt;
+}
+
+// Replace update
+update = cleanUpdate;
+
+// Fix reset
+const origReset = resetGame;
+resetGame = function() {
+  origReset();
+  starPoints = 0;
+  spawnAccum = 0;
+  lastStarsCollected = 0;
+};
+
+// Fix die
+const origDie2 = die;
+die = function() {
+  score = Math.floor(distance) + starPoints;
+  origDie2();
+};
+
+// ==================== MAIN LOOP ====================
+let lastTime = performance.now();
+function loop(now) {
+  const dt = Math.min((now - lastTime) / 1000, 0.05);
+  lastTime = now;
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+
+// ==================== DEBUG HARNESS ====================
+window.__omGame = {
+  getState: () => ({
+    phase, score, best, distance: Math.floor(distance), stars, gravity, speed
+  }),
+  getStats: () => ({
+    score, best, distance: Math.floor(distance), starsCollected, flips, playTimeMs
+  }),
+  sendAction: (a) => {
+    if (!a || !a.type) return;
+    if (a.type === 'start') {
+      if (phase === 'title' || phase === 'gameover') { initAudio(); startGame(); }
+    } else if (a.type === 'flip') {
+      doFlip();
+    } else if (a.type === 'restart') {
+      initAudio(); startGame();
+    } else if (a.type === 'pause') {
+      handleAction({ type: 'pause' });
+    }
+  },
+  runSelfTests: () => {
+    const results = [];
+    const savedPhase = phase;
+    const savedGravity = gravity;
+    const savedScore = score;
+    const savedDistance = distance;
+    const savedStars = stars;
+    const savedObstacles = obstacles.slice();
+    const savedStarItems = starItems.slice();
+    const savedRobotY = robotY;
+    const savedRobotVY = robotVY;
+    const savedRobotRot = robotRot;
+    const savedTargetRot = targetRot;
+    const savedCombo = combo;
+    const savedStarPoints = starPoints;
+    const savedStarsCollected = starsCollected;
+    const savedLastStarComboTime = lastStarComboTime;
+
+    // Test 1: flip toggles gravity
+    try {
+      startGame();
+      const g1 = gravity;
+      doFlip();
+      const g2 = gravity;
+      doFlip();
+      const g3 = gravity;
+      const passed = g1 === 1 && g2 === -1 && g3 === 1;
+      results.push({ name: 'flip_toggles_gravity', passed, expected: '1 -> -1 -> 1', actual: `${g1} -> ${g2} -> ${g3}` });
+    } catch(e) {
+      results.push({ name: 'flip_toggles_gravity', passed: false, expected: 'no error', actual: String(e) });
+    }
+
+    // Test 2: spike collision ends game
+    try {
+      startGame();
+      // Place a spike directly on the robot
+      obstacles = [{ type: 'spike', side: 'floor', x: ROBOT_X, w: 36, h: 42 }];
+      robotY = FLOOR_Y - ROBOT_H;
+      gravity = 1;
+      // Force update
+      cleanUpdate(0.016);
+      const passed = phase === 'gameover';
+      results.push({ name: 'spike_collision_ends_game', passed, expected: 'gameover', actual: phase });
+    } catch(e) {
+      results.push({ name: 'spike_collision_ends_game', passed: false, expected: 'no error', actual: String(e) });
+    }
+
+    // Test 3: star pickup increases score
+    try {
+      startGame();
+      const scoreBefore = score;
+      starItems = [{ x: ROBOT_X + ROBOT_W / 2, y: robotY + ROBOT_H / 2, r: 12, collected: false, phase: 0 }];
+      obstacles = [];
+      cleanUpdate(0.016);
+      const passed = score > scoreBefore || stars > 0;
+      results.push({ name: 'star_pickup_increases_score', passed, expected: 'score increases', actual: `score ${scoreBefore} -> ${score}` });
+    } catch(e) {
+      results.push({ name: 'star_pickup_increases_score', passed: false, expected: 'no error', actual: String(e) });
+    }
+
+    // Test 4: distance increases while playing
+    try {
+      startGame();
+      const d1 = distance;
+      cleanUpdate(0.1);
+      const d2 = distance;
+      const passed = d2 > d1;
+      results.push({ name: 'distance_increases_while_playing', passed, expected: 'distance increases', actual: `${d1.toFixed(2)} -> ${d2.toFixed(2)}` });
+    } catch(e) {
+      results.push({ name: 'distance_increases_while_playing', passed: false, expected: 'no error', actual: String(e) });
+    }
+
+    // Restore state
+    phase = savedPhase;
+    gravity = savedGravity;
+    score = savedScore;
+    distance = savedDistance;
+    stars = savedStars;
+    obstacles = savedObstacles;
+    starItems = savedStarItems;
+    robotY = savedRobotY;
+    robotVY = savedRobotVY;
+    robotRot = savedRobotRot;
+    targetRot = savedTargetRot;
+    combo = savedCombo;
+    starPoints = savedStarPoints;
+    starsCollected = savedStarsCollected;
+    lastStarComboTime = savedLastStarComboTime;
+
+    return results;
+  }
+};
+
+// ==================== BOOT ====================
+requestAnimationFrame(loop);
+
+</script>
+</body>
+</html>
