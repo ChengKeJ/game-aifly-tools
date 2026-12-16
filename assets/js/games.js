@@ -976,5 +976,7 @@ const GAMES = [
   
       {slug:"gravity-flip", name:"Gravity Flip", cat:"Arcade", emoji:"🔄", desc:"Flip gravity and run forever: a tiny robot sprints across two surfaces — floor and ceiling — dodging spikes and gaps while grabbing stars. One button, endless danger. How far can you get?", license:"Original", source:"AIFly Games", thumb:"/assets/thumbs/gravity-flip.jpg"},
   
-      {slug:"deep-sea-catch", name:"Deep Sea Catch", cat:"Arcade", emoji:"🎣", desc:"Steer a little fishing boat, drop the hook and reel in the catch: shallow fish are worth 10, deep fish 30, but old boots, tin cans and spiky pufferfish cost a life. Chain catches within 4 seconds to build your combo up to x5. 60 seconds on the clock — how big is your haul?", license:"Original", source:"AIFly Games", thumb:"/assets/thumbs/deep-sea-catch.jpg"}
+      {slug:"deep-sea-catch", name:"Deep Sea Catch", cat:"Arcade", emoji:"🎣", desc:"Steer a little fishing boat, drop the hook and reel in the catch: shallow fish are worth 10, deep fish 30, but old boots, tin cans and spiky pufferfish cost a life. Chain catches within 4 seconds to build your combo up to x5. 60 seconds on the clock — how big is your haul?", license:"Original", source:"AIFly Games", thumb:"/assets/thumbs/deep-sea-catch.jpg"},
+  
+      {slug:"crystal-cannon", name:"Crystal Cannon", cat:"Shooting", emoji:"🔮", desc:"Aim the brass cannon on the canyon cliff and shatter the crystals drifting through the twilight sky: big slow ones are worth 10, small fast ones 30, and a rare golden crystal pays 50. Chain hits within 4 seconds to build your combo up to x5 — but dark spiky bombs cost a life. 60 seconds on the clock, how many can you break?", license:"Original", source:"AIFly Games", thumb:"/assets/thumbs/crystal-cannon.jpg"}
 ];
