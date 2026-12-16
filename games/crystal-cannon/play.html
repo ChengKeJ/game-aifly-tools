@@ -1,0 +1,1335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Crystal Cannon</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #0b0e1a; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: crosshair; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(function () {
+  'use strict';
+
+  var canvas = document.getElementById('game');
+  var ctx = canvas.getContext('2d');
+  var W = 0, H = 0;
+
+  function resize() {
+    W = canvas.width = Math.max(320, window.innerWidth);
+    H = canvas.height = Math.max(240, window.innerHeight);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------- Constants ----------
+  var BEST_KEY = 'crystalCannonBest';
+  var RELOAD_TIME = 0.7;
+  var GAME_TIME = 60;
+  var MAX_LIVES = 3;
+  var COMBO_WINDOW = 4.0;
+  var GRAVITY = 620;
+  var ORB_SPEED = 760;
+  var MAX_CRYSTALS = 6;
+  var MAX_BOMBS = 2;
+  var MIN_ANGLE = -Math.PI + 0.18; // clamped so never downward
+  var MAX_ANGLE = -0.18;
+
+  // ---------- State ----------
+  var phase = 'title'; // title | playing | paused | gameover
+  var score = 0;
+  var lives = MAX_LIVES;
+  var timeLeft = GAME_TIME;
+  var combo = 1;
+  var comboTimer = 0;
+  var crystalsShattered = 0;
+  var shotsFired = 0;
+  var bombsHit = 0;
+  var best = 0;
+  var playTimeMs = 0;
+  var gameOverReason = '';
+
+  var aimAngle = -Math.PI / 2;
+  var reloadTimer = 0;
+  var shakeTime = 0;
+  var shakeMag = 0;
+  var muzzleFlash = 0;
+
+  var crystals = [];
+  var bombs = [];
+  var orbs = [];
+  var particles = [];
+  var floatTexts = [];
+  var stars = [];
+
+  var cannonX = 0, cannonY = 0;
+
+  var audioCtx = null;
+  var audioReady = false;
+
+  // ---------- Audio ----------
+  function initAudio() {
+    if (audioReady) { return; }
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) {
+        audioCtx = new AC();
+        audioReady = true;
+      }
+    } catch (e) {
+      audioCtx = null;
+    }
+  }
+
+  function beep(freq, dur, type, vol, slideTo) {
+    if (!audioCtx) { return; }
+    try {
+      var o = audioCtx.createOscillator();
+      var g = audioCtx.createGain();
+      o.type = type || 'sine';
+      o.frequency.setValueAtTime(freq, audioCtx.currentTime);
+      if (slideTo) {
+        o.frequency.exponentialRampToValueAtTime(slideTo, audioCtx.currentTime + dur);
+      }
+      g.gain.setValueAtTime(vol || 0.15, audioCtx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + dur);
+      o.connect(g);
+      g.connect(audioCtx.destination);
+      o.start();
+      o.stop(audioCtx.currentTime + dur + 0.02);
+    } catch (e) { /* ignore */ }
+  }
+
+  function sfxFire() {
+    beep(220, 0.18, 'sawtooth', 0.14, 90);
+  }
+  function sfxShatter() {
+    beep(880, 0.12, 'triangle', 0.16, 1400);
+    beep(1320, 0.1, 'sine', 0.09, 1700);
+  }
+  function sfxBomb() {
+    beep(90, 0.4, 'sawtooth', 0.22, 40);
+    beep(50, 0.5, 'square', 0.14, 30);
+  }
+  function sfxGameOver() {
+    beep(440, 0.3, 'triangle', 0.18, 220);
+    beep(220, 0.5, 'sine', 0.16, 80);
+  }
+
+  // ---------- Helpers ----------
+  function rand(a, b) { return a + Math.random() * (b - a); }
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  function dist2(ax, ay, bx, by) {
+    var dx = ax - bx, dy = ay - by;
+    return dx * dx + dy * dy;
+  }
+  function loadBest() {
+    try {
+      var v = window.localStorage.getItem(BEST_KEY);
+      if (v) {
+        var n = parseInt(v, 10);
+        if (!isNaN(n) && n > 0) { best = n; }
+      }
+    } catch (e) { /* ignore */ }
+  }
+  function saveBest() {
+    try {
+      window.localStorage.setItem(BEST_KEY, String(best));
+    } catch (e) { /* ignore */ }
+  }
+
+  // ---------- Init world ----------
+  function makeStars() {
+    stars = [];
+    for (var i = 0; i < 90; i++) {
+      stars.push({
+        x: Math.random() * W,
+        y: Math.random() * H * 0.75,
+        r: rand(0.5, 1.8),
+        tw: rand(0, Math.PI * 2),
+        sp: rand(0.6, 2.2)
+      });
+    }
+  }
+
+  function difficultySpeed() {
+    return 1 + Math.min(2.2, score / 500);
+  }
+
+  function spawnCrystal(forceType) {
+    var r = Math.random();
+    var type = forceType || (r < 0.08 ? 'golden' : (r < 0.36 ? 'small' : (r < 0.72 ? 'medium' : 'large')));
+    var radius, points, speed;
+    if (type === 'golden') { radius = 14; points = 50; speed = 70; }
+    else if (type === 'small') { radius = 13; points = 30; speed = 130; }
+    else if (type === 'medium') { radius = 20; points = 20; speed = 90; }
+    else { radius = 28; points = 10; speed = 55; }
+
+    var dir = Math.random() < 0.5 ? -1 : 1;
+    var c = {
+      x: Math.random() < 0.5 ? -radius : W + radius,
+      y: rand(H * 0.10, H * 0.62),
+      vx: dir * speed * rand(0.8, 1.2),
+      vy: 0,
+      radius: radius,
+      points: points,
+      type: type,
+      bobPhase: rand(0, Math.PI * 2),
+      bobAmp: rand(8, 26),
+      bobSpd: rand(1.2, 2.6),
+      baseY: 0,
+      rot: rand(0, Math.PI * 2),
+      rotSpd: rand(-1.2, 1.2)
+    };
+    c.baseY = c.y;
+    crystals.push(c);
+  }
+
+  function spawnBomb() {
+    var dir = Math.random() < 0.5 ? -1 : 1;
+    var radius = 17;
+    bombs.push({
+      x: Math.random() < 0.5 ? -radius : W + radius,
+      y: rand(H * 0.12, H * 0.58),
+      vx: dir * 80 * rand(0.8, 1.3),
+      vy: 0,
+      radius: radius,
+      rot: rand(0, Math.PI * 2),
+      rotSpd: rand(-2, 2),
+      bobPhase: rand(0, Math.PI * 2),
+      bobAmp: rand(6, 18),
+      baseY: 0
+    });
+    bombs[bombs.length - 1].baseY = bombs[bombs.length - 1].y;
+  }
+
+  function resetWorld() {
+    crystals = [];
+    bombs = [];
+    orbs = [];
+    particles = [];
+    floatTexts = [];
+    for (var i = 0; i < MAX_CRYSTALS; i++) {
+      spawnCrystal();
+      var c = crystals[crystals.length - 1];
+      if (c) { c.x = rand(W * 0.1, W * 0.9); }
+    }
+    for (var j = 0; j < MAX_BOMBS; j++) {
+      spawnBomb();
+      var b = bombs[bombs.length - 1];
+      if (b) { b.x = rand(W * 0.15, W * 0.85); }
+    }
+    cannonX = W / 2;
+    cannonY = H - 60;
+    aimAngle = -Math.PI / 2;
+    reloadTimer = 0;
+    shakeTime = 0;
+    shakeMag = 0;
+    muzzleFlash = 0;
+  }
+
+  function startGame() {
+    score = 0;
+    lives = MAX_LIVES;
+    timeLeft = GAME_TIME;
+    combo = 1;
+    comboTimer = 0;
+    crystalsShattered = 0;
+    shotsFired = 0;
+    bombsHit = 0;
+    playTimeMs = 0;
+    gameOverReason = '';
+    resetWorld();
+    phase = 'playing';
+  }
+
+  function endGame(reason) {
+    if (phase === 'gameover') { return; }
+    phase = 'gameover';
+    gameOverReason = reason || 'time';
+    if (score > best) {
+      best = score;
+      saveBest();
+    }
+    sfxGameOver();
+  }
+
+  // ---------- Firing ----------
+  function fireOrb() {
+    if (phase !== 'playing') { return; }
+    if (reloadTimer > 0) { return; }
+    var bx = cannonX + Math.cos(aimAngle) * 52;
+    var by = cannonY + Math.sin(aimAngle) * 52;
+    orbs.push({
+      x: bx,
+      y: by,
+      vx: Math.cos(aimAngle) * ORB_SPEED,
+      vy: Math.sin(aimAngle) * ORB_SPEED,
+      radius: 6,
+      trail: []
+    });
+    reloadTimer = RELOAD_TIME;
+    shotsFired++;
+    muzzleFlash = 0.12;
+    sfxFire();
+  }
+
+  // ---------- Effects ----------
+  function burst(x, y, color, count, speed) {
+    for (var i = 0; i < count; i++) {
+      var a = Math.random() * Math.PI * 2;
+      var s = rand(speed * 0.3, speed);
+      particles.push({
+        x: x,
+        y: y,
+        vx: Math.cos(a) * s,
+        vy: Math.sin(a) * s,
+        life: rand(0.4, 0.9),
+        maxLife: 0.9,
+        color: color,
+        size: rand(1.5, 4)
+      });
+    }
+  }
+
+  function addFloatText(x, y, text, color) {
+    floatTexts.push({ x: x, y: y, text: text, color: color, life: 1.0, vy: -50 });
+  }
+
+  function addShake(mag, time) {
+    shakeMag = Math.max(shakeMag, mag);
+    shakeTime = Math.max(shakeTime, time);
+  }
+
+  // ---------- Crystal hit ----------
+  function crystalColor(type) {
+    if (type === 'golden') { return '#ffd54a'; }
+    if (type === 'small') { return '#7ff3ff'; }
+    if (type === 'medium') { return '#b388ff'; }
+    return '#6ee7a8';
+  }
+
+  function shatterCrystal(index) {
+    var c = crystals[index];
+    if (!c) { return; }
+    var col = crystalColor(c.type);
+    burst(c.x, c.y, col, 18, 260);
+    // combo logic
+    comboTimer = COMBO_WINDOW;
+    combo = Math.min(5, combo + 1);
+    var gained = c.points * combo;
+    score += gained;
+    crystalsShattered++;
+    addFloatText(c.x, c.y, '+' + gained, col);
+    sfxShatter();
+    crystals.splice(index, 1);
+    // respawn after delay -> schedule via a pending crystal
+    crystals.push({
+      x: 0, y: 0, vx: 0, vy: 0, radius: 0, points: 0, type: 'pending',
+      bobPhase: 0, bobAmp: 0, bobSpd: 0, baseY: 0, rot: 0, rotSpd: 0,
+      respawn: 0.9
+    });
+  }
+
+  function hitBomb(index) {
+    var b = bombs[index];
+    if (!b) { return; }
+    burst(b.x, b.y, '#ff5a5a', 26, 320);
+    addShake(14, 0.45);
+    sfxBomb();
+    bombsHit++;
+    lives--;
+    combo = 1;
+    comboTimer = 0;
+    addFloatText(b.x, b.y, '-1 LIFE', '#ff5a5a');
+    bombs.splice(index, 1);
+    bombs.push({
+      x: 0, y: 0, vx: 0, vy: 0, radius: 0, rot: 0, rotSpd: 0,
+      bobPhase: 0, bobAmp: 0, baseY: 0, respawn: 1.2
+    });
+    if (lives <= 0) {
+      lives = 0;
+      endGame('lives');
+    }
+  }
+
+  // ---------- Update ----------
+  function update(dt) {
+    // stars twinkle
+    for (var s = 0; s < stars.length; s++) {
+      var st = stars[s];
+      if (st) { st.tw += dt * st.sp; }
+    }
+
+    // effects always update
+    updateParticles(dt);
+    updateFloatTexts(dt);
+    if (muzzleFlash > 0) { muzzleFlash -= dt; }
+    if (shakeTime > 0) {
+      shakeTime -= dt;
+      if (shakeTime <= 0) { shakeMag = 0; }
+    }
+
+    if (phase !== 'playing') { return; }
+
+    playTimeMs += dt * 1000;
+    timeLeft -= dt;
+    if (timeLeft <= 0) {
+      timeLeft = 0;
+      endGame('time');
+      return;
+    }
+
+    if (reloadTimer > 0) { reloadTimer -= dt; }
+
+    // combo decay
+    if (combo > 1) {
+      comboTimer -= dt;
+      if (comboTimer <= 0) {
+        combo = 1;
+        comboTimer = 0;
+      }
+    }
+
+    var spdMul = difficultySpeed();
+
+    // crystals
+    for (var i = crystals.length - 1; i >= 0; i--) {
+      var c = crystals[i];
+      if (!c) { continue; }
+      if (c.type === 'pending') {
+        c.respawn -= dt;
+        if (c.respawn <= 0) {
+          crystals.splice(i, 1);
+          spawnCrystal();
+        }
+        continue;
+      }
+      c.x += c.vx * spdMul * dt;
+      c.bobPhase += c.bobSpd * dt;
+      c.y = c.baseY + Math.sin(c.bobPhase) * c.bobAmp;
+      c.rot += c.rotSpd * dt;
+      // wrap
+      if (c.vx > 0 && c.x - c.radius > W) { c.x = -c.radius; c.baseY = rand(H * 0.10, H * 0.62); }
+      if (c.vx < 0 && c.x + c.radius < 0) { c.x = W + c.radius; c.baseY = rand(H * 0.10, H * 0.62); }
+      c.y = clamp(c.y, c.radius + 10, H * 0.72);
+    }
+
+    // bombs
+    for (var j = bombs.length - 1; j >= 0; j--) {
+      var b = bombs[j];
+      if (!b) { continue; }
+      if (b.respawn !== undefined && b.respawn > 0) {
+        b.respawn -= dt;
+        if (b.respawn <= 0) {
+          bombs.splice(j, 1);
+          spawnBomb();
+        }
+        continue;
+      }
+      b.x += b.vx * spdMul * dt;
+      b.bobPhase += 1.8 * dt;
+      b.y = b.baseY + Math.sin(b.bobPhase) * b.bobAmp;
+      b.rot += b.rotSpd * dt;
+      if (b.vx > 0 && b.x - b.radius > W) { b.x = -b.radius; b.baseY = rand(H * 0.12, H * 0.58); }
+      if (b.vx < 0 && b.x + b.radius < 0) { b.x = W + b.radius; b.baseY = rand(H * 0.12, H * 0.58); }
+      b.y = clamp(b.y, b.radius + 10, H * 0.70);
+    }
+
+    // orbs
+    for (var k = orbs.length - 1; k >= 0; k--) {
+      var o = orbs[k];
+      if (!o) { continue; }
+      o.vy += GRAVITY * dt;
+      o.x += o.vx * dt;
+      o.y += o.vy * dt;
+      o.trail.push({ x: o.x, y: o.y });
+      if (o.trail.length > 12) { o.trail.shift(); }
+
+      // check crystal collisions
+      var hit = false;
+      for (var ci = crystals.length - 1; ci >= 0; ci--) {
+        var cr = crystals[ci];
+        if (!cr || cr.type === 'pending') { continue; }
+        var rr = cr.radius + o.radius;
+        if (dist2(o.x, o.y, cr.x, cr.y) <= rr * rr) {
+          shatterCrystal(ci);
+          hit = true;
+          break;
+        }
+      }
+      if (hit) {
+        orbs.splice(k, 1);
+        continue;
+      }
+      // bomb collisions
+      for (var bi = bombs.length - 1; bi >= 0; bi--) {
+        var bm = bombs[bi];
+        if (!bm || (bm.respawn !== undefined && bm.respawn > 0)) { continue; }
+        var brr = bm.radius + o.radius;
+        if (dist2(o.x, o.y, bm.x, bm.y) <= brr * brr) {
+          hitBomb(bi);
+          hit = true;
+          break;
+        }
+      }
+      if (hit) {
+        orbs.splice(k, 1);
+        continue;
+      }
+      // out of bounds -> reset combo
+      if (o.x < -40 || o.x > W + 40 || o.y > H + 40 || o.y < -400) {
+        orbs.splice(k, 1);
+        combo = 1;
+        comboTimer = 0;
+      }
+    }
+  }
+
+  function updateParticles(dt) {
+    for (var i = particles.length - 1; i >= 0; i--) {
+      var p = particles[i];
+      if (!p) { continue; }
+      p.life -= dt;
+      if (p.life <= 0) { particles.splice(i, 1); continue; }
+      p.vy += 380 * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
+  }
+
+  function updateFloatTexts(dt) {
+    for (var i = floatTexts.length - 1; i >= 0; i--) {
+      var f = floatTexts[i];
+      if (!f) { continue; }
+      f.life -= dt;
+      if (f.life <= 0) { floatTexts.splice(i, 1); continue; }
+      f.y += f.vy * dt;
+    }
+  }
+
+  // ---------- Drawing ----------
+  function drawBackground() {
+    // twilight gradient
+    var g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#0b1026');
+    g.addColorStop(0.45, '#1b1f3d');
+    g.addColorStop(0.75, '#3a2a4d');
+    g.addColorStop(1, '#5a3550');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    // stars
+    for (var i = 0; i < stars.length; i++) {
+      var s = stars[i];
+      if (!s) { continue; }
+      var a = 0.35 + 0.45 * Math.abs(Math.sin(s.tw));
+      ctx.fillStyle = 'rgba(220,230,255,' + a.toFixed(3) + ')';
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // moon
+    ctx.fillStyle = 'rgba(255,240,210,0.85)';
+    ctx.beginPath();
+    ctx.arc(W * 0.82, H * 0.16, 34, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,240,210,0.12)';
+    ctx.beginPath();
+    ctx.arc(W * 0.82, H * 0.16, 60, 0, Math.PI * 2);
+    ctx.fill();
+
+    // canyon layers
+    drawCanyonLayer(H * 0.66, '#2a1f38', 0.9, 0.0);
+    drawCanyonLayer(H * 0.74, '#1e1630', 1.4, 1.7);
+    drawCanyonLayer(H * 0.84, '#140f24', 2.1, 3.4);
+  }
+
+  function drawCanyonLayer(baseY, color, amp, phaseOff) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    ctx.lineTo(0, baseY);
+    var step = 40;
+    for (var x = 0; x <= W + step; x += step) {
+      var n = Math.sin(x * 0.008 * amp + phaseOff) * 26 +
+              Math.sin(x * 0.021 * amp + phaseOff * 2) * 14;
+      ctx.lineTo(x, baseY + n);
+    }
+    ctx.lineTo(W, H);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawCrystal(c) {
+    if (!c || c.type === 'pending') { return; }
+    var col = crystalColor(c.type);
+    ctx.save();
+    ctx.translate(c.x, c.y);
+    ctx.rotate(c.rot);
+    // glow
+    ctx.shadowColor = col;
+    ctx.shadowBlur = 18;
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    var sides = 6;
+    for (var i = 0; i < sides; i++) {
+      var a = (i / sides) * Math.PI * 2;
+      var rr = (i % 2 === 0) ? c.radius : c.radius * 0.72;
+      var px = Math.cos(a) * rr;
+      var py = Math.sin(a) * rr;
+      if (i === 0) { ctx.moveTo(px, py); } else { ctx.lineTo(px, py); }
+    }
+    ctx.closePath();
+    ctx.fill();
+    // inner highlight
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.beginPath();
+    ctx.arc(-c.radius * 0.22, -c.radius * 0.22, c.radius * 0.28, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawBomb(b) {
+    if (!b || (b.respawn !== undefined && b.respawn > 0)) { return; }
+    ctx.save();
+    ctx.translate(b.x, b.y);
+    ctx.rotate(b.rot);
+    // spikes
+    ctx.fillStyle = '#3a1a2a';
+    var spikes = 8;
+    ctx.beginPath();
+    for (var i = 0; i < spikes; i++) {
+      var a1 = (i / spikes) * Math.PI * 2;
+      var a2 = ((i + 0.5) / spikes) * Math.PI * 2;
+      ctx.lineTo(Math.cos(a1) * (b.radius + 9), Math.sin(a1) * (b.radius + 9));
+      ctx.lineTo(Math.cos(a2) * b.radius * 0.85, Math.sin(a2) * b.radius * 0.85);
+    }
+    ctx.closePath();
+    ctx.fill();
+    // core
+    ctx.shadowColor = '#ff3355';
+    ctx.shadowBlur = 16;
+    ctx.fillStyle = '#1a0d18';
+    ctx.beginPath();
+    ctx.arc(0, 0, b.radius * 0.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#ff4d6d';
+    ctx.beginPath();
+    ctx.arc(0, 0, b.radius * 0.34, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawOrb(o) {
+    if (!o) { return; }
+    // trail
+    for (var i = 0; i < o.trail.length; i++) {
+      var t = o.trail[i];
+      if (!t) { continue; }
+      var frac = i / o.trail.length;
+      ctx.fillStyle = 'rgba(120,240,255,' + (frac * 0.35).toFixed(3) + ')';
+      ctx.beginPath();
+      ctx.arc(t.x, t.y, o.radius * frac * 0.9, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.save();
+    ctx.shadowColor = '#7ff3ff';
+    ctx.shadowBlur = 16;
+    ctx.fillStyle = '#d8ffff';
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, o.radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawCannon() {
+    var angle = aimAngle;
+    // base rock
+    ctx.fillStyle = '#241a2e';
+    ctx.beginPath();
+    ctx.ellipse(cannonX, cannonY + 18, 54, 22, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#2f2340';
+    ctx.beginPath();
+    ctx.ellipse(cannonX, cannonY + 14, 40, 16, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // barrel
+    ctx.save();
+    ctx.translate(cannonX, cannonY);
+    ctx.rotate(angle);
+    var bg = ctx.createLinearGradient(0, -10, 0, 10);
+    bg.addColorStop(0, '#d9a441');
+    bg.addColorStop(0.5, '#b8822c');
+    bg.addColorStop(1, '#7a5418');
+    ctx.fillStyle = bg;
+    ctx.beginPath();
+    ctx.rect(0, -11, 56, 22);
+    ctx.fill();
+    // rim
+    ctx.fillStyle = '#e8c060';
+    ctx.beginPath();
+    ctx.rect(52, -13, 8, 26);
+    ctx.fill();
+    // highlight
+    ctx.fillStyle = 'rgba(255,240,180,0.35)';
+    ctx.beginPath();
+    ctx.rect(4, -8, 44, 5);
+    ctx.fill();
+    ctx.restore();
+
+    // wheel / hub
+    ctx.fillStyle = '#8a5e22';
+    ctx.beginPath();
+    ctx.arc(cannonX, cannonY, 15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#c99a3d';
+    ctx.beginPath();
+    ctx.arc(cannonX, cannonY, 9, 0, Math.PI * 2);
+    ctx.fill();
+
+    // muzzle flash
+    if (muzzleFlash > 0) {
+      var fx = cannonX + Math.cos(angle) * 60;
+      var fy = cannonY + Math.sin(angle) * 60;
+      var fa = clamp(muzzleFlash / 0.12, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = fa;
+      ctx.fillStyle = '#fff6b0';
+      ctx.shadowColor = '#ffdd55';
+      ctx.shadowBlur = 24;
+      ctx.beginPath();
+      ctx.arc(fx, fy, 14 * fa + 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // reload indicator
+    if (phase === 'playing') {
+      var rp = 1 - clamp(reloadTimer / RELOAD_TIME, 0, 1);
+      var ix = cannonX;
+      var iy = cannonY + 42;
+      ctx.fillStyle = 'rgba(0,0,0,0.45)';
+      ctx.fillRect(ix - 26, iy - 4, 52, 8);
+      ctx.fillStyle = rp >= 1 ? '#7ff3ff' : '#d9a441';
+      ctx.fillRect(ix - 24, iy - 2, 48 * rp, 4);
+    }
+  }
+
+  function drawTrajectory() {
+    if (phase !== 'playing') { return; }
+    var bx = cannonX + Math.cos(aimAngle) * 56;
+    var by = cannonY + Math.sin(aimAngle) * 56;
+    var vx = Math.cos(aimAngle) * ORB_SPEED;
+    var vy = Math.sin(aimAngle) * ORB_SPEED;
+    var px = bx, py = by;
+    var tStep = 0.045;
+    ctx.fillStyle = 'rgba(160,240,255,0.55)';
+    for (var i = 0; i < 42; i++) {
+      var t = i * tStep;
+      px = bx + vx * t;
+      py = by + vy * t + 0.5 * GRAVITY * t * t;
+      if (py > H || px < -20 || px > W + 20) { break; }
+      var rad = 2.6 - i * 0.045;
+      if (rad < 0.6) { rad = 0.6; }
+      ctx.beginPath();
+      ctx.arc(px, py, rad, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawParticles() {
+    for (var i = 0; i < particles.length; i++) {
+      var p = particles[i];
+      if (!p) { continue; }
+      var a = clamp(p.life / p.maxLife, 0, 1);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size * a, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawFloatTexts() {
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 20px system-ui, sans-serif';
+    for (var i = 0; i < floatTexts.length; i++) {
+      var f = floatTexts[i];
+      if (!f) { continue; }
+      var a = clamp(f.life, 0, 1);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = f.color;
+      ctx.shadowColor = f.color;
+      ctx.shadowBlur = 10;
+      ctx.fillText(f.text, f.x, f.y);
+    }
+    ctx.globalAlpha = 1;
+    ctx.shadowBlur = 0;
+  }
+
+  function drawHeart(x, y, size, filled) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.beginPath();
+    ctx.moveTo(0, size * 0.35);
+    ctx.bezierCurveTo(-size, -size * 0.5, -size * 0.5, -size * 1.1, 0, -size * 0.45);
+    ctx.bezierCurveTo(size * 0.5, -size * 1.1, size, -size * 0.5, 0, size * 0.35);
+    ctx.closePath();
+    if (filled) {
+      ctx.fillStyle = '#ff4d6d';
+      ctx.fill();
+    } else {
+      ctx.strokeStyle = 'rgba(255,120,140,0.45)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawHUD() {
+    if (phase === 'title') { return; }
+    // score
+    ctx.textAlign = 'left';
+    ctx.font = 'bold 26px system-ui, sans-serif';
+    ctx.fillStyle = '#eaf6ff';
+    ctx.shadowColor = 'rgba(0,0,0,0.6)';
+    ctx.shadowBlur = 6;
+    ctx.fillText('Score ' + score, 22, 42);
+    ctx.font = 'bold 16px system-ui, sans-serif';
+    ctx.fillStyle = '#9fd8ff';
+    ctx.fillText('Best ' + best, 22, 66);
+
+    // combo
+    if (combo > 1) {
+      ctx.textAlign = 'left';
+      ctx.font = 'bold 22px system-ui, sans-serif';
+      ctx.fillStyle = '#ffd54a';
+      ctx.shadowColor = '#ffd54a';
+      ctx.shadowBlur = 12;
+      ctx.fillText('x' + combo + ' COMBO', 22, 98);
+      ctx.shadowBlur = 6;
+    }
+
+    // lives
+    for (var i = 0; i < MAX_LIVES; i++) {
+      drawHeart(W - 34 - i * 34, 38, 12, i < lives);
+    }
+
+    // timer bar
+    var barW = Math.min(360, W * 0.5);
+    var barX = (W - barW) / 2;
+    var barY = 20;
+    ctx.fillStyle = 'rgba(0,0,0,0.4)';
+    ctx.fillRect(barX, barY, barW, 12);
+    var frac = clamp(timeLeft / GAME_TIME, 0, 1);
+    var col = frac > 0.5 ? '#7ff3ff' : (frac > 0.25 ? '#ffd54a' : '#ff5a5a');
+    ctx.fillStyle = col;
+    ctx.fillRect(barX, barY, barW * frac, 12);
+    ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(barX, barY, barW, 12);
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 14px system-ui, sans-serif';
+    ctx.fillStyle = '#eaf6ff';
+    ctx.fillText(Math.ceil(timeLeft) + 's', W / 2, barY + 30);
+    ctx.shadowBlur = 0;
+  }
+
+  function drawTitle() {
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(6,8,20,0.55)';
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.font = 'bold ' + Math.min(72, W * 0.11) + 'px system-ui, sans-serif';
+    ctx.fillStyle = '#ffd54a';
+    ctx.shadowColor = '#ffb347';
+    ctx.shadowBlur = 24;
+    ctx.fillText('CRYSTAL CANNON', W / 2, H * 0.28);
+    ctx.shadowBlur = 0;
+
+    ctx.font = '16px system-ui, sans-serif';
+    ctx.fillStyle = '#cfe8ff';
+    var lines = [
+      'Aim with mouse / touch or A,D / arrow keys',
+      'Click, tap or press Space to fire',
+      'Shatter crystals — chain hits for combo multipliers',
+      'Avoid the dark spiky bombs (they cost a life)',
+      '60 seconds. 3 lives. P pauses, R restarts.'
+    ];
+    for (var i = 0; i < lines.length; i++) {
+      ctx.fillText(lines[i], W / 2, H * 0.42 + i * 26);
+    }
+
+    // start button
+    var bw = 200, bh = 56;
+    var bx = W / 2 - bw / 2;
+    var by = H * 0.72;
+    ctx.fillStyle = '#d9a441';
+    ctx.beginPath();
+    ctx.roundRect ? ctx.roundRect(bx, by, bw, bh, 12) : ctx.rect(bx, by, bw, bh);
+    ctx.fill();
+    ctx.fillStyle = '#1a1024';
+    ctx.font = 'bold 24px system-ui, sans-serif';
+    ctx.fillText('START', W / 2, by + 37);
+
+    ctx.font = '14px system-ui, sans-serif';
+    ctx.fillStyle = '#9fd8ff';
+    ctx.fillText('Best: ' + best, W / 2, by - 18);
+  }
+
+  function drawPause() {
+    ctx.fillStyle = 'rgba(6,8,20,0.65)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 56px system-ui, sans-serif';
+    ctx.fillStyle = '#ffd54a';
+    ctx.shadowColor = '#ffb347';
+    ctx.shadowBlur = 18;
+    ctx.fillText('PAUSED', W / 2, H / 2 - 10);
+    ctx.shadowBlur = 0;
+    ctx.font = '18px system-ui, sans-serif';
+    ctx.fillStyle = '#cfe8ff';
+    ctx.fillText('Press P to resume', W / 2, H / 2 + 40);
+  }
+
+  function drawGameOver() {
+    ctx.fillStyle = 'rgba(6,8,20,0.72)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 52px system-ui, sans-serif';
+    ctx.fillStyle = gameOverReason === 'lives' ? '#ff5a5a' : '#ffd54a';
+    ctx.shadowColor = ctx.fillStyle;
+    ctx.shadowBlur = 20;
+    ctx.fillText(gameOverReason === 'lives' ? 'GAME OVER' : 'TIME UP!', W / 2, H * 0.24);
+    ctx.shadowBlur = 0;
+
+    ctx.font = 'bold 34px system-ui, sans-serif';
+    ctx.fillStyle = '#eaf6ff';
+    ctx.fillText('Score: ' + score, W / 2, H * 0.38);
+    ctx.font = '22px system-ui, sans-serif';
+    ctx.fillStyle = '#9fd8ff';
+    ctx.fillText('Best: ' + best, W / 2, H * 0.45);
+
+    var acc = shotsFired > 0 ? Math.round((crystalsShattered / shotsFired) * 100) : 0;
+    if (acc > 100) { acc = 100; }
+    ctx.font = '18px system-ui, sans-serif';
+    ctx.fillStyle = '#cfe8ff';
+    ctx.fillText('Crystals shattered: ' + crystalsShattered, W / 2, H * 0.54);
+    ctx.fillText('Accuracy: ' + acc + '%', W / 2, H * 0.60);
+
+    var bw = 220, bh = 56;
+    var bx = W / 2 - bw / 2;
+    var by = H * 0.72;
+    ctx.fillStyle = '#d9a441';
+    ctx.beginPath();
+    ctx.roundRect ? ctx.roundRect(bx, by, bw, bh, 12) : ctx.rect(bx, by, bw, bh);
+    ctx.fill();
+    ctx.fillStyle = '#1a1024';
+    ctx.font = 'bold 22px system-ui, sans-serif';
+    ctx.fillText('PLAY AGAIN', W / 2, by + 36);
+  }
+
+  function render() {
+    ctx.save();
+    // screen shake
+    if (shakeTime > 0 && shakeMag > 0) {
+      var sx = (Math.random() * 2 - 1) * shakeMag;
+      var sy = (Math.random() * 2 - 1) * shakeMag;
+      ctx.translate(sx, sy);
+    }
+
+    drawBackground();
+
+    // world entities
+    for (var i = 0; i < crystals.length; i++) { drawCrystal(crystals[i]); }
+    for (var j = 0; j < bombs.length; j++) { drawBomb(bombs[j]); }
+    for (var k = 0; k < orbs.length; k++) { drawOrb(orbs[k]); }
+    drawParticles();
+    drawTrajectory();
+    drawCannon();
+    drawFloatTexts();
+
+    ctx.restore();
+
+    drawHUD();
+    if (phase === 'title') { drawTitle(); }
+    if (phase === 'paused') { drawPause(); }
+    if (phase === 'gameover') { drawGameOver(); }
+  }
+
+  // ---------- Input ----------
+  var pointer = { x: 0, y: 0, active: false, down: false };
+
+  function updateAimFromPointer() {
+    if (!pointer.active) { return; }
+    var dx = pointer.x - cannonX;
+    var dy = pointer.y - cannonY;
+    if (dx === 0 && dy === 0) { return; }
+    var a = Math.atan2(dy, dx);
+    // clamp so never downward (keep angle in upper half)
+    if (a > 0) {
+      a = (dx >= 0) ? -MAX_ANGLE : MIN_ANGLE;
+    }
+    aimAngle = clamp(a, MIN_ANGLE, MAX_ANGLE);
+  }
+
+  function handleStartOrClick() {
+    if (phase === 'title') {
+      initAudio();
+      startGame();
+      return true; // consumed, do not fire
+    }
+    if (phase === 'gameover') {
+      initAudio();
+      startGame();
+      return true;
+    }
+    return false;
+  }
+
+  canvas.addEventListener('mousemove', function (e) {
+    var r = canvas.getBoundingClientRect();
+    pointer.x = e.clientX - r.left;
+    pointer.y = e.clientY - r.top;
+    pointer.active = true;
+    if (phase === 'playing') { updateAimFromPointer(); }
+  });
+
+  canvas.addEventListener('mousedown', function (e) {
+    initAudio();
+    var r = canvas.getBoundingClientRect();
+    pointer.x = e.clientX - r.left;
+    pointer.y = e.clientY - r.top;
+    pointer.active = true;
+    pointer.down = true;
+
+    if (handleStartOrClick()) { return; }
+    if (phase === 'playing') {
+      updateAimFromPointer();
+      fireOrb();
+    }
+  });
+
+  canvas.addEventListener('mouseup', function () {
+    pointer.down = false;
+  });
+
+  canvas.addEventListener('touchstart', function (e) {
+    e.preventDefault();
+    initAudio();
+    var r = canvas.getBoundingClientRect();
+    var t = e.changedTouches && e.changedTouches[0];
+    if (!t) { return; }
+    pointer.x = t.clientX - r.left;
+    pointer.y = t.clientY - r.top;
+    pointer.active = true;
+    pointer.down = true;
+
+    if (handleStartOrClick()) { return; }
+    if (phase === 'playing') {
+      updateAimFromPointer();
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('touchmove', function (e) {
+    e.preventDefault();
+    var r = canvas.getBoundingClientRect();
+    var t = e.changedTouches && e.changedTouches[0];
+    if (!t) { return; }
+    pointer.x = t.clientX - r.left;
+    pointer.y = t.clientY - r.top;
+    pointer.active = true;
+    if (phase === 'playing') { updateAimFromPointer(); }
+  }, { passive: false });
+
+  canvas.addEventListener('touchend', function (e) {
+    e.preventDefault();
+    if (pointer.down && phase === 'playing') {
+      fireOrb();
+    }
+    pointer.down = false;
+  }, { passive: false });
+
+  window.addEventListener('keydown', function (e) {
+    var key = e.key;
+    if (key === ' ' || key === 'Spacebar') {
+      e.preventDefault();
+      initAudio();
+      if (phase === 'title' || phase === 'gameover') {
+        startGame();
+        return;
+      }
+      if (phase === 'playing') {
+        fireOrb();
+        return;
+      }
+    }
+    if (key === 'p' || key === 'P') {
+      if (phase === 'playing') { phase = 'paused'; }
+      else if (phase === 'paused') { phase = 'playing'; }
+      return;
+    }
+    if (key === 'r' || key === 'R') {
+      initAudio();
+      startGame();
+      return;
+    }
+    if (phase === 'playing') {
+      if (key === 'ArrowLeft' || key === 'a' || key === 'A') {
+        aimAngle = clamp(aimAngle - 0.06, MIN_ANGLE, MAX_ANGLE);
+        e.preventDefault();
+      } else if (key === 'ArrowRight' || key === 'd' || key === 'D') {
+        aimAngle = clamp(aimAngle + 0.06, MIN_ANGLE, MAX_ANGLE);
+        e.preventDefault();
+      }
+    }
+  });
+
+  // ---------- Main loop ----------
+  var lastTime = 0;
+  function loop(ts) {
+    if (!lastTime) { lastTime = ts; }
+    var dt = (ts - lastTime) / 1000;
+    lastTime = ts;
+    if (dt > 0.05) { dt = 0.05; }
+    if (dt < 0) { dt = 0; }
+
+    update(dt);
+    render();
+    window.requestAnimationFrame(loop);
+  }
+
+  // ---------- Bootstrap ----------
+  loadBest();
+  makeStars();
+  cannonX = W / 2;
+  cannonY = H - 60;
+  resetWorld();
+  phase = 'title';
+  window.requestAnimationFrame(loop);
+
+  // ---------- Debug harness ----------
+  window.__omGame = {
+    getState: function () {
+      return {
+        phase: phase,
+        score: score,
+        lives: lives,
+        timeLeft: timeLeft,
+        combo: combo
+      };
+    },
+    getStats: function () {
+      return {
+        score: score,
+        best: best,
+        crystalsShattered: crystalsShattered,
+        shotsFired: shotsFired,
+        bombsHit: bombsHit,
+        playTimeMs: playTimeMs
+      };
+    },
+    sendAction: function (a) {
+      if (!a || typeof a !== 'object') { return; }
+      var type = a.type;
+      if (type === 'start') {
+        initAudio();
+        startGame();
+        return;
+      }
+      if (type === 'aim') {
+        if (typeof a.x === 'number' && typeof a.y === 'number') {
+          pointer.x = a.x;
+          pointer.y = a.y;
+          pointer.active = true;
+          updateAimFromPointer();
+        }
+        return;
+      }
+      if (type === 'fire') {
+        fireOrb();
+        return;
+      }
+      if (type === 'restart') {
+        initAudio();
+        startGame();
+        return;
+      }
+      if (type === 'pause') {
+        if (phase === 'playing') { phase = 'paused'; }
+        else if (phase === 'paused') { phase = 'playing'; }
+        return;
+      }
+    },
+    runSelfTests: function () {
+      var results = [];
+      var saved = {
+        phase: phase,
+        score: score,
+        lives: lives,
+        timeLeft: timeLeft,
+        combo: combo,
+        comboTimer: comboTimer,
+        crystalsShattered: crystalsShattered,
+        shotsFired: shotsFired,
+        bombsHit: bombsHit,
+        playTimeMs: playTimeMs,
+        gameOverReason: gameOverReason
+      };
+      var savedCrystals = crystals.slice();
+      var savedBombs = bombs.slice();
+
+      function restore() {
+        phase = saved.phase;
+        score = saved.score;
+        lives = saved.lives;
+        timeLeft = saved.timeLeft;
+        combo = saved.combo;
+        comboTimer = saved.comboTimer;
+        crystalsShattered = saved.crystalsShattered;
+        shotsFired = saved.shotsFired;
+        bombsHit = saved.bombsHit;
+        playTimeMs = saved.playTimeMs;
+        gameOverReason = saved.gameOverReason;
+        crystals = savedCrystals;
+        bombs = savedBombs;
+      }
+
+      // Test 1: shattering a crystal increases score
+      try {
+        phase = 'playing';
+        score = 0;
+        combo = 1;
+        comboTimer = 0;
+        crystals = [];
+        bombs = [];
+        crystals.push({
+          x: 100, y: 100, vx: 0, vy: 0, radius: 20, points: 20, type: 'medium',
+          bobPhase: 0, bobAmp: 0, bobSpd: 0, baseY: 100, rot: 0, rotSpd: 0
+        });
+        var beforeScore = score;
+        shatterCrystal(0);
+        results.push({
+          name: 'shatter crystal increases score',
+          passed: score > beforeScore,
+          expected: 'score > ' + beforeScore,
+          actual: score
+        });
+      } catch (e) {
+        results.push({ name: 'shatter crystal increases score', passed: false, expected: 'no error', actual: String(e) });
+      }
+      restore();
+
+      // Test 2: hitting a bomb reduces a life
+      try {
+        phase = 'playing';
+        lives = MAX_LIVES;
+        combo = 1;
+        comboTimer = 0;
+        crystals = [];
+        bombs = [];
+        bombs.push({
+          x: 100, y: 100, vx: 0, vy: 0, radius: 17, rot: 0, rotSpd: 0,
+          bobPhase: 0, bobAmp: 0, baseY: 100
+        });
+        var beforeLives = lives;
+        hitBomb(0);
+        results.push({
+          name: 'hitting a bomb reduces a life',
+          passed: lives === beforeLives - 1,
+          expected: beforeLives - 1,
+          actual: lives
+        });
+      } catch (e) {
+        results.push({ name: 'hitting a bomb reduces a life', passed: false, expected: 'no error', actual: String(e) });
+      }
+      restore();
+
+      // Test 3: timer counts down while playing
+      try {
+        phase = 'playing';
+        timeLeft = 30;
+        lives = MAX_LIVES;
+        score = 0;
+        combo = 1;
+        comboTimer = 0;
+        crystals = [];
+        bombs = [];
+        orbs = [];
+        var beforeTime = timeLeft;
+        update(0.5);
+        results.push({
+          name: 'timer counts down while playing',
+          passed: timeLeft < beforeTime,
+          expected: 'timeLeft < ' + beforeTime,
+          actual: timeLeft
+        });
+      } catch (e) {
+        results.push({ name: 'timer counts down while playing', passed: false, expected: 'no error', actual: String(e) });
+      }
+      restore();
+
+      // Test 4: game over triggers at 0 lives
+      try {
+        phase = 'playing';
+        lives = 1;
+        combo = 1;
+        comboTimer = 0;
+        crystals = [];
+        bombs = [];
+        bombs.push({
+          x: 100, y: 100, vx: 0, vy: 0, radius: 17, rot: 0, rotSpd: 0,
+          bobPhase: 0, bobAmp: 0, baseY: 100
+        });
+        hitBomb(0);
+        results.push({
+          name: 'game over triggers at 0 lives',
+          passed: phase === 'gameover' && lives === 0,
+          expected: 'gameover with 0 lives',
+          actual: phase + ' / ' + lives
+        });
+      } catch (e) {
+        results.push({ name: 'game over triggers at 0 lives', passed: false, expected: 'no error', actual: String(e) });
+      }
+      restore();
+
+      // Test 5: game over triggers at 0 time
+      try {
+        phase = 'playing';
+        timeLeft = 0.2;
+        lives = MAX_LIVES;
+        score = 0;
+        combo = 1;
+        comboTimer = 0;
+        crystals = [];
+        bombs = [];
+        orbs = [];
+        update(0.5);
+        results.push({
+          name: 'game over triggers at 0 time',
+          passed: phase === 'gameover' && timeLeft <= 0,
+          expected: 'gameover with timeLeft <= 0',
+          actual: phase + ' / ' + timeLeft
+        });
+      } catch (e) {
+        results.push({ name: 'game over triggers at 0 time', passed: false, expected: 'no error', actual: String(e) });
+      }
+      restore();
+
+      return results;
+    }
+  };
+})();
+</script>
+</body>
+</html>
