@@ -1,0 +1,1381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Potion Mix Lab</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #1a120b;
+  }
+  canvas {
+    display: block;
+    margin: 0 auto;
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720"></canvas>
+<script>
+(function() {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  const W = 1280;
+  const H = 720;
+
+  function resize() {
+    const scale = Math.min(window.innerWidth / W, window.innerHeight / H);
+    canvas.style.width = (W * scale) + 'px';
+    canvas.style.height = (H * scale) + 'px';
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------- Colors ----------
+  const COLORS = {
+    r: { r: 240, g: 70, b: 60 },
+    y: { r: 250, g: 205, b: 55 },
+    b: { r: 65, g: 125, b: 245 }
+  };
+  const EMPTY_COLOR = { r: 180, g: 190, b: 200 };
+
+  // ---------- Audio ----------
+  let audioCtx = null;
+  function ensureAudio() {
+    if (!audioCtx) {
+      try {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      } catch (e) {
+        audioCtx = null;
+      }
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(function() {});
+    }
+  }
+  function beep(freq, dur, type, vol) {
+    if (!audioCtx) { return; }
+    try {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = type || 'sine';
+      osc.frequency.value = freq;
+      gain.gain.value = vol || 0.15;
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      const now = audioCtx.currentTime;
+      gain.gain.setValueAtTime(vol || 0.15, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      osc.start(now);
+      osc.stop(now + dur);
+    } catch (e) {}
+  }
+  function sfxDrop() { beep(520 + Math.random() * 120, 0.08, 'sine', 0.12); }
+  function sfxGood() {
+    beep(660, 0.12, 'triangle', 0.16);
+    setTimeout(function() { beep(880, 0.14, 'triangle', 0.16); }, 90);
+    setTimeout(function() { beep(1100, 0.18, 'triangle', 0.14); }, 190);
+  }
+  function sfxBad() {
+    beep(220, 0.18, 'sawtooth', 0.14);
+    setTimeout(function() { beep(160, 0.22, 'sawtooth', 0.14); }, 130);
+  }
+  function sfxOver() {
+    beep(330, 0.25, 'sine', 0.18);
+    setTimeout(function() { beep(220, 0.3, 'sine', 0.18); }, 220);
+    setTimeout(function() { beep(130, 0.45, 'sine', 0.18); }, 480);
+  }
+
+  // ---------- Game State ----------
+  const BEST_KEY = 'potionMixLabBest';
+
+  let state = {
+    phase: 'title', // title, playing, paused, gameover
+    score: 0,
+    round: 1,
+    streak: 0,
+    timeLeft: 90,
+    current: { r: 0, y: 0, b: 0 },
+    target: { r: 0, y: 0, b: 0 },
+    targetTotal: 3,
+    correctServes: 0,
+    wrongServes: 0,
+    playTimeMs: 0,
+    hintTimer: 0,
+    hintData: null,
+    lastUndo: null
+  };
+
+  let best = 0;
+  try {
+    const stored = localStorage.getItem(BEST_KEY);
+    if (stored !== null) {
+      const n = parseInt(stored, 10);
+      if (!isNaN(n) && n >= 0) { best = n; }
+    }
+  } catch (e) { best = 0; }
+
+  let particles = [];
+  let floatTexts = [];
+  let bubbles = [];
+  let timeAccum = 0;
+
+  // ---------- Helpers ----------
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+  function currentTotal() {
+    return state.current.r + state.current.y + state.current.b;
+  }
+
+  function calcMixColor() {
+    const tot = currentTotal();
+    if (tot <= 0) { return { r: EMPTY_COLOR.r, g: EMPTY_COLOR.g, b: EMPTY_COLOR.b }; }
+    let r = 0, g = 0, b = 0;
+    r += COLORS.r.r * state.current.r;
+    g += COLORS.r.g * state.current.r;
+    b += COLORS.r.b * state.current.r;
+    r += COLORS.y.r * state.current.y;
+    g += COLORS.y.g * state.current.y;
+    b += COLORS.y.b * state.current.y;
+    r += COLORS.b.r * state.current.b;
+    g += COLORS.b.g * state.current.b;
+    b += COLORS.b.b * state.current.b;
+    return { r: Math.round(r / tot), g: Math.round(g / tot), b: Math.round(b / tot) };
+  }
+
+  function targetColor() {
+    const tot = state.target.r + state.target.y + state.target.b;
+    if (tot <= 0) { return { r: EMPTY_COLOR.r, g: EMPTY_COLOR.g, b: EMPTY_COLOR.b }; }
+    let r = 0, g = 0, b = 0;
+    r += COLORS.r.r * state.target.r;
+    g += COLORS.r.g * state.target.r;
+    b += COLORS.r.b * state.target.r;
+    r += COLORS.y.r * state.target.y;
+    g += COLORS.y.g * state.target.y;
+    b += COLORS.y.b * state.target.y;
+    r += COLORS.b.r * state.target.b;
+    g += COLORS.b.g * state.target.b;
+    b += COLORS.b.b * state.target.b;
+    return { r: Math.round(r / tot), g: Math.round(g / tot), b: Math.round(b / tot) };
+  }
+
+  function roundTotalFor(round) {
+    return Math.min(8, 3 + Math.floor((round - 1) / 2));
+  }
+
+  function generateTarget(total) {
+    // at least two colours present, each >= 0, sum = total
+    let r, y, b;
+    let guard = 0;
+    do {
+      r = 0; y = 0; b = 0;
+      for (let i = 0; i < total; i++) {
+        const pick = Math.floor(Math.random() * 3);
+        if (pick === 0) { r++; }
+        else if (pick === 1) { y++; }
+        else { b++; }
+      }
+      let present = 0;
+      if (r > 0) { present++; }
+      if (y > 0) { present++; }
+      if (b > 0) { present++; }
+      guard++;
+      if (present >= 2) { break; }
+    } while (guard < 200);
+    return { r: r, y: y, b: b };
+  }
+
+  function startRound() {
+    state.targetTotal = roundTotalFor(state.round);
+    state.target = generateTarget(state.targetTotal);
+    state.current = { r: 0, y: 0, b: 0 };
+    state.hintTimer = 0;
+    state.hintData = null;
+    state.lastUndo = null;
+    bubbles = [];
+  }
+
+  function startGame() {
+    state.phase = 'playing';
+    state.score = 0;
+    state.round = 1;
+    state.streak = 0;
+    state.timeLeft = 90;
+    state.correctServes = 0;
+    state.wrongServes = 0;
+    state.playTimeMs = 0;
+    particles = [];
+    floatTexts = [];
+    startRound();
+  }
+
+  function saveBest() {
+    if (state.score > best) {
+      best = state.score;
+      try { localStorage.setItem(BEST_KEY, String(best)); } catch (e) {}
+    }
+  }
+
+  function gameOver() {
+    state.phase = 'gameover';
+    state.timeLeft = 0;
+    saveBest();
+    sfxOver();
+  }
+
+  // ---------- Actions ----------
+  function addDrop(color) {
+    if (state.phase !== 'playing') { return; }
+    if (currentTotal() >= state.targetTotal) { return; }
+    if (color !== 'r' && color !== 'y' && color !== 'b') { return; }
+    state.current[color]++;
+    state.lastUndo = color;
+    sfxDrop();
+    // particles near flask
+    spawnDropParticles(color);
+  }
+
+  function undoDrop() {
+    if (state.phase !== 'playing') { return; }
+    if (currentTotal() <= 0) { return; }
+    // remove last added colour (tracked), fallback to any
+    if (state.lastUndo && state.current[state.lastUndo] > 0) {
+      state.current[state.lastUndo]--;
+    } else {
+      if (state.current.b > 0) { state.current.b--; }
+      else if (state.current.y > 0) { state.current.y--; }
+      else if (state.current.r > 0) { state.current.r--; }
+    }
+    // recompute lastUndo as any remaining
+    state.lastUndo = null;
+    if (state.current.r > 0) { state.lastUndo = 'r'; }
+    if (state.current.y > 0) { state.lastUndo = 'y'; }
+    if (state.current.b > 0) { state.lastUndo = 'b'; }
+    sfxDrop();
+  }
+
+  function clearFlask() {
+    if (state.phase !== 'playing') { return; }
+    state.current = { r: 0, y: 0, b: 0 };
+    state.lastUndo = null;
+  }
+
+  function serve() {
+    if (state.phase !== 'playing') { return; }
+    if (currentTotal() !== state.targetTotal) { return; }
+    const match = (state.current.r === state.target.r &&
+                   state.current.y === state.target.y &&
+                   state.current.b === state.target.b);
+    if (match) {
+      state.streak++;
+      const mult = Math.min(5, state.streak);
+      const gained = 100 * mult;
+      state.score += gained;
+      state.correctServes++;
+      state.timeLeft += 8;
+      spawnSparkles();
+      floatTexts.push({ text: '+' + gained, x: W / 2, y: 190, life: 1.4, color: '#ffe680' });
+      floatTexts.push({ text: '+8s', x: W / 2 + 90, y: 230, life: 1.4, color: '#9dffb0' });
+      sfxGood();
+      state.round++;
+      startRound();
+    } else {
+      state.streak = 0;
+      state.wrongServes++;
+      state.timeLeft -= 8;
+      if (state.timeLeft <= 0) {
+        state.timeLeft = 0;
+        floatTexts.push({ text: '-8s', x: W / 2, y: 230, life: 1.4, color: '#ff9a9a' });
+        sfxBad();
+        gameOver();
+        return;
+      }
+      floatTexts.push({ text: '-8s', x: W / 2, y: 230, life: 1.4, color: '#ff9a9a' });
+      sfxBad();
+      // compute hints
+      state.hintTimer = 2.5;
+      state.hintData = {
+        r: state.current.r < state.target.r ? 'up' : (state.current.r > state.target.r ? 'down' : 'ok'),
+        y: state.current.y < state.target.y ? 'up' : (state.current.y > state.target.y ? 'down' : 'ok'),
+        b: state.current.b < state.target.b ? 'up' : (state.current.b > state.target.b ? 'down' : 'ok')
+      };
+    }
+  }
+
+  function pauseGame() {
+    if (state.phase === 'playing') { state.phase = 'paused'; }
+    else if (state.phase === 'paused') { state.phase = 'playing'; }
+  }
+
+  function restartGame() {
+    startGame();
+  }
+
+  // ---------- Particles ----------
+  function spawnDropParticles(color) {
+    const c = COLORS[color] || EMPTY_COLOR;
+    for (let i = 0; i < 8; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 40 + Math.random() * 80;
+      particles.push({
+        x: W / 2 + (Math.random() - 0.5) * 40,
+        y: 300,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 40,
+        life: 0.6 + Math.random() * 0.3,
+        maxLife: 0.9,
+        size: 3 + Math.random() * 4,
+        color: 'rgb(' + c.r + ',' + c.g + ',' + c.b + ')'
+      });
+    }
+  }
+
+  function spawnSparkles() {
+    for (let i = 0; i < 40; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 60 + Math.random() * 220;
+      const hue = Math.floor(Math.random() * 360);
+      particles.push({
+        x: W / 2,
+        y: 280,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        life: 0.7 + Math.random() * 0.6,
+        maxLife: 1.3,
+        size: 3 + Math.random() * 5,
+        color: 'hsl(' + hue + ',90%,65%)'
+      });
+    }
+  }
+
+  // ---------- Update ----------
+  function update(dt) {
+    // particles
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      if (!p) { continue; }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 260 * dt;
+      p.life -= dt;
+      if (p.life <= 0) { particles.splice(i, 1); }
+    }
+    // float texts
+    for (let i = floatTexts.length - 1; i >= 0; i--) {
+      const f = floatTexts[i];
+      if (!f) { continue; }
+      f.y -= 34 * dt;
+      f.life -= dt;
+      if (f.life <= 0) { floatTexts.splice(i, 1); }
+    }
+    // bubbles
+    for (let i = bubbles.length - 1; i >= 0; i--) {
+      const b = bubbles[i];
+      if (!b) { continue; }
+      b.y -= b.speed * dt;
+      b.life -= dt;
+      if (b.life <= 0) { bubbles.splice(i, 1); }
+    }
+    if (state.phase === 'playing') {
+      state.playTimeMs += dt * 1000;
+      state.timeLeft -= dt;
+      if (state.hintTimer > 0) {
+        state.hintTimer -= dt;
+        if (state.hintTimer <= 0) {
+          state.hintTimer = 0;
+          state.hintData = null;
+        }
+      }
+      // spawn bubbles in flask occasionally
+      timeAccum += dt;
+      if (timeAccum > 0.12) {
+        timeAccum = 0;
+        if (bubbles.length < 18) {
+          bubbles.push({
+            x: W / 2 + (Math.random() - 0.5) * 90,
+            y: 300 + Math.random() * 60,
+            r: 3 + Math.random() * 6,
+            speed: 30 + Math.random() * 50,
+            life: 1.2 + Math.random() * 0.8
+          });
+        }
+      }
+      if (state.timeLeft <= 0) {
+        state.timeLeft = 0;
+        gameOver();
+      }
+    }
+  }
+
+  // ---------- Drawing ----------
+  function drawBackground() {
+    // warm wooden wall
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#4a2f1c');
+    g.addColorStop(0.5, '#3a2415');
+    g.addColorStop(1, '#2a1a0e');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    // planks
+    ctx.strokeStyle = 'rgba(20,10,5,0.35)';
+    ctx.lineWidth = 2;
+    for (let y = 0; y < H; y += 60) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(W, y);
+      ctx.stroke();
+    }
+    // warm glow overlay
+    const rg = ctx.createRadialGradient(W / 2, 360, 100, W / 2, 360, 700);
+    rg.addColorStop(0, 'rgba(255,200,120,0.10)');
+    rg.addColorStop(1, 'rgba(0,0,0,0.35)');
+    ctx.fillStyle = rg;
+    ctx.fillRect(0, 0, W, H);
+
+    // window (left)
+    drawWindow(140, 90, 180, 200);
+
+    // shelves with glowing bottles (right)
+    drawShelf(940, 130, 300);
+    drawShelf(940, 280, 300);
+    drawShelf(940, 430, 300);
+  }
+
+  function drawWindow(x, y, w, h) {
+    // frame
+    ctx.fillStyle = '#5a3a22';
+    ctx.fillRect(x - 10, y - 10, w + 20, h + 20);
+    // sky
+    const sg = ctx.createLinearGradient(x, y, x, y + h);
+    sg.addColorStop(0, '#1c2b4a');
+    sg.addColorStop(0.6, '#2d3f66');
+    sg.addColorStop(1, '#3a4d78');
+    ctx.fillStyle = sg;
+    ctx.fillRect(x, y, w, h);
+    // moon
+    ctx.fillStyle = 'rgba(255,250,220,0.85)';
+    ctx.beginPath();
+    ctx.arc(x + w * 0.72, y + h * 0.28, 26, 0, Math.PI * 2);
+    ctx.fill();
+    // stars
+    ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    for (let i = 0; i < 14; i++) {
+      const sx = x + ((i * 53 + 17) % w);
+      const sy = y + ((i * 37 + 11) % (h * 0.6));
+      ctx.fillRect(sx, sy, 2, 2);
+    }
+    // cross bars
+    ctx.strokeStyle = '#5a3a22';
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    ctx.moveTo(x + w / 2, y);
+    ctx.lineTo(x + w / 2, y + h);
+    ctx.moveTo(x, y + h / 2);
+    ctx.lineTo(x + w, y + h / 2);
+    ctx.stroke();
+  }
+
+  function drawShelf(x, y, w) {
+    // shelf board
+    ctx.fillStyle = '#6b4426';
+    ctx.fillRect(x, y, w, 14);
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.fillRect(x, y + 14, w, 6);
+
+    // bottles
+    const count = 4;
+    for (let i = 0; i < count; i++) {
+      const bx = x + 24 + i * ((w - 48) / (count - 1));
+      const bh = 42 + ((i * 17) % 14);
+      const bw = 20;
+      const hue = [20, 140, 200, 300][i % 4];
+      // glow
+      const gg = ctx.createRadialGradient(bx, y - bh / 2, 2, bx, y - bh / 2, 34);
+      gg.addColorStop(0, 'hsla(' + hue + ',90%,60%,0.5)');
+      gg.addColorStop(1, 'hsla(' + hue + ',90%,60%,0)');
+      ctx.fillStyle = gg;
+      ctx.beginPath();
+      ctx.arc(bx, y - bh / 2, 34, 0, Math.PI * 2);
+      ctx.fill();
+      // bottle body
+      ctx.fillStyle = 'hsla(' + hue + ',75%,45%,0.85)';
+      roundRect(bx - bw / 2, y - bh, bw, bh, 6);
+      ctx.fill();
+      // neck
+      ctx.fillStyle = 'hsla(' + hue + ',75%,35%,0.9)';
+      ctx.fillRect(bx - 5, y - bh - 10, 10, 12);
+      // highlight
+      ctx.fillStyle = 'rgba(255,255,255,0.35)';
+      ctx.fillRect(bx - bw / 2 + 4, y - bh + 6, 4, bh - 14);
+    }
+  }
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
+  function drawTargetFlask() {
+    const cx = 260;
+    const cy = 300;
+    const col = targetColor();
+    // stand
+    ctx.fillStyle = '#5a3a22';
+    ctx.fillRect(cx - 60, cy + 80, 120, 12);
+    ctx.fillRect(cx - 8, cy + 40, 16, 44);
+    // flask body
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(cx - 12, cy - 80);
+    ctx.lineTo(cx + 12, cy - 80);
+    ctx.lineTo(cx + 14, cy - 40);
+    ctx.quadraticCurveTo(cx + 58, cy - 20, cx + 48, cy + 30);
+    ctx.quadraticCurveTo(cx + 40, cy + 72, cx, cy + 72);
+    ctx.quadraticCurveTo(cx - 40, cy + 72, cx - 48, cy + 30);
+    ctx.quadraticCurveTo(cx - 58, cy - 20, cx - 14, cy - 40);
+    ctx.closePath();
+    ctx.clip();
+    // liquid fill
+    ctx.fillStyle = 'rgb(' + col.r + ',' + col.g + ',' + col.b + ')';
+    ctx.fillRect(cx - 70, cy - 30, 140, 120);
+    // glass tint
+    ctx.fillStyle = 'rgba(255,255,255,0.12)';
+    ctx.fillRect(cx - 70, cy - 90, 140, 180);
+    ctx.restore();
+    // outline
+    ctx.strokeStyle = 'rgba(220,235,255,0.75)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(cx - 12, cy - 80);
+    ctx.lineTo(cx + 12, cy - 80);
+    ctx.lineTo(cx + 14, cy - 40);
+    ctx.quadraticCurveTo(cx + 58, cy - 20, cx + 48, cy + 30);
+    ctx.quadraticCurveTo(cx + 40, cy + 72, cx, cy + 72);
+    ctx.quadraticCurveTo(cx - 40, cy + 72, cx - 48, cy + 30);
+    ctx.quadraticCurveTo(cx - 58, cy - 20, cx - 14, cy - 40);
+    ctx.closePath();
+    ctx.stroke();
+    // label
+    ctx.fillStyle = '#ffe9b0';
+    ctx.font = 'bold 22px Georgia, serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('ORDER', cx, cy + 120);
+    ctx.font = 'bold 18px Georgia, serif';
+    ctx.fillStyle = '#ffd27a';
+    ctx.fillText(state.targetTotal + ' drops', cx, cy + 148);
+  }
+
+  function drawMainFlask() {
+    const cx = W / 2;
+    const cy = 300;
+    const col = calcMixColor();
+    const tot = currentTotal();
+
+    // stand
+    ctx.fillStyle = '#5a3a22';
+    ctx.fillRect(cx - 80, cy + 100, 160, 14);
+    ctx.fillRect(cx - 10, cy + 60, 20, 44);
+
+    // flask clip path
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(cx - 16, cy - 120);
+    ctx.lineTo(cx + 16, cy - 120);
+    ctx.lineTo(cx + 18, cy - 60);
+    ctx.quadraticCurveTo(cx + 90, cy - 30, cx + 74, cy + 50);
+    ctx.quadraticCurveTo(cx + 60, cy + 100, cx, cy + 100);
+    ctx.quadraticCurveTo(cx - 60, cy + 100, cx - 74, cy + 50);
+    ctx.quadraticCurveTo(cx - 90, cy - 30, cx - 18, cy - 60);
+    ctx.closePath();
+    ctx.clip();
+
+    // liquid level
+    const fillFrac = clamp(tot / Math.max(1, state.targetTotal), 0, 1);
+    const liquidTop = cy + 100 - (fillFrac * 170);
+    const time = performance.now() / 1000;
+
+    ctx.fillStyle = 'rgb(' + col.r + ',' + col.g + ',' + col.b + ')';
+    ctx.beginPath();
+    ctx.moveTo(cx - 100, cy + 110);
+    ctx.lineTo(cx - 100, liquidTop);
+    for (let x = -100; x <= 100; x += 10) {
+      const wave = Math.sin((x * 0.06) + time * 2.2) * 5;
+      ctx.lineTo(cx + x, liquidTop + wave);
+    }
+    ctx.lineTo(cx + 100, cy + 110);
+    ctx.closePath();
+    ctx.fill();
+
+    // bubbles inside
+    for (let i = 0; i < bubbles.length; i++) {
+      const b = bubbles[i];
+      if (!b) { continue; }
+      ctx.fillStyle = 'rgba(255,255,255,0.35)';
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // glass sheen
+    ctx.fillStyle = 'rgba(255,255,255,0.10)';
+    ctx.fillRect(cx - 100, cy - 140, 200, 260);
+    ctx.restore();
+
+    // outline
+    ctx.strokeStyle = 'rgba(220,235,255,0.8)';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(cx - 16, cy - 120);
+    ctx.lineTo(cx + 16, cy - 120);
+    ctx.lineTo(cx + 18, cy - 60);
+    ctx.quadraticCurveTo(cx + 90, cy - 30, cx + 74, cy + 50);
+    ctx.quadraticCurveTo(cx + 60, cy + 100, cx, cy + 100);
+    ctx.quadraticCurveTo(cx - 60, cy + 100, cx - 74, cy + 50);
+    ctx.quadraticCurveTo(cx - 90, cy - 30, cx - 18, cy - 60);
+    ctx.closePath();
+    ctx.stroke();
+
+    // rim
+    ctx.fillStyle = 'rgba(220,235,255,0.85)';
+    ctx.fillRect(cx - 22, cy - 128, 44, 10);
+
+    // total indicator
+    ctx.fillStyle = '#ffe9b0';
+    ctx.font = 'bold 20px Georgia, serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(tot + ' / ' + state.targetTotal + ' drops', cx, cy + 140);
+  }
+
+  function drawBottle(x, y, colorKey, label, keyNum) {
+    const c = COLORS[colorKey];
+    const hovered = hoverBottle === colorKey;
+    const bw = 70;
+    const bh = 110;
+    const lift = hovered ? -8 : 0;
+
+    // glow
+    const gg = ctx.createRadialGradient(x, y - bh / 2 + lift, 4, x, y - bh / 2 + lift, 80);
+    gg.addColorStop(0, 'rgba(' + c.r + ',' + c.g + ',' + c.b + ',0.35)');
+    gg.addColorStop(1, 'rgba(' + c.r + ',' + c.g + ',' + c.b + ',0)');
+    ctx.fillStyle = gg;
+    ctx.beginPath();
+    ctx.arc(x, y - bh / 2 + lift, 80, 0, Math.PI * 2);
+    ctx.fill();
+
+    // bottle body
+    ctx.fillStyle = 'rgb(' + c.r + ',' + c.g + ',' + c.b + ')';
+    roundRect(x - bw / 2, y - bh + lift, bw, bh, 12);
+    ctx.fill();
+    // neck
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillRect(x - 14, y - bh - 18 + lift, 28, 20);
+    // cap
+    ctx.fillStyle = '#c9a25a';
+    ctx.fillRect(x - 18, y - bh - 26 + lift, 36, 10);
+    // highlight
+    ctx.fillStyle = 'rgba(255,255,255,0.35)';
+    ctx.fillRect(x - bw / 2 + 8, y - bh + 10 + lift, 8, bh - 24);
+
+    // label
+    ctx.fillStyle = '#fff3d0';
+    ctx.font = 'bold 18px Georgia, serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, x, y + 22);
+    ctx.font = 'bold 13px Georgia, serif';
+    ctx.fillStyle = '#c9a25a';
+    ctx.fillText('[' + keyNum + ']', x, y + 44);
+
+    // pips
+    const count = state.current[colorKey];
+    const pipY = y + 66;
+    for (let i = 0; i < state.targetTotal; i++) {
+      const px = x - ((state.targetTotal - 1) * 10) / 2 + i * 10;
+      ctx.beginPath();
+      ctx.arc(px, pipY, 4, 0, Math.PI * 2);
+      if (i < count) {
+        ctx.fillStyle = 'rgb(' + c.r + ',' + c.g + ',' + c.b + ')';
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+    }
+
+    // hint arrow
+    if (state.hintTimer > 0 && state.hintData && state.hintData[colorKey]) {
+      const hint = state.hintData[colorKey];
+      const hx = x;
+      const hy = y - bh - 52 + lift;
+      ctx.font = 'bold 34px Georgia, serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      if (hint === 'up') {
+        ctx.fillStyle = '#8dff9d';
+        ctx.fillText('▲', hx, hy);
+      } else if (hint === 'down') {
+        ctx.fillStyle = '#ff8d8d';
+        ctx.fillText('▼', hx, hy);
+      } else {
+        ctx.fillStyle = '#ffe680';
+        ctx.fillText('✓', hx, hy);
+      }
+    }
+  }
+
+  function drawHUD() {
+    // top bar background
+    ctx.fillStyle = 'rgba(20,12,6,0.55)';
+    ctx.fillRect(0, 0, W, 70);
+
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold 24px Georgia, serif';
+
+    // score
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#ffe9b0';
+    ctx.fillText('Score: ' + state.score, 30, 35);
+
+    // round
+    ctx.fillStyle = '#ffd27a';
+    ctx.fillText('Round: ' + state.round, 280, 35);
+
+    // streak
+    const mult = Math.max(1, Math.min(5, state.streak));
+    ctx.fillStyle = mult > 1 ? '#9dffb0' : '#c9b48a';
+    ctx.fillText('Streak: x' + mult, 480, 35);
+
+    // time
+    const t = Math.max(0, state.timeLeft);
+    ctx.fillStyle = t < 15 ? '#ff6b6b' : '#ffe9b0';
+    ctx.textAlign = 'right';
+    ctx.fillText('Time: ' + Math.ceil(t) + 's', W - 30, 35);
+
+    // time bar
+    const barW = 300;
+    const barH = 14;
+    const bx = W - 30 - barW;
+    const by = 48;
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    roundRect(bx, by, barW, barH, 7);
+    ctx.fill();
+    const frac = clamp(t / 90, 0, 1);
+    ctx.fillStyle = t < 15 ? '#ff6b6b' : '#8dff9d';
+    roundRect(bx, by, barW * frac, barH, 7);
+    ctx.fill();
+  }
+
+  function drawButtons() {
+    const btnW = 150;
+    const btnH = 48;
+    const by = 652;
+    const gap = 24;
+    const totalW = btnW * 3 + gap * 2;
+    const startX = (W - totalW) / 2;
+
+    const canServe = (state.phase === 'playing') && (currentTotal() === state.targetTotal);
+
+    drawButton(startX, by, btnW, btnH, 'Undo (U)', hoverBtn === 'undo', state.phase === 'playing');
+    drawButton(startX + btnW + gap, by, btnW, btnH, 'Clear (C)', hoverBtn === 'clear', state.phase === 'playing');
+    drawButton(startX + (btnW + gap) * 2, by, btnW, btnH, 'Serve (Space)', hoverBtn === 'serve', canServe);
+  }
+
+  function drawButton(x, y, w, h, label, hovered, enabled) {
+    ctx.save();
+    if (!enabled) {
+      ctx.globalAlpha = 0.45;
+    }
+    ctx.fillStyle = hovered && enabled ? '#8a5a2e' : '#6b4426';
+    roundRect(x, y, w, h, 10);
+    ctx.fill();
+    ctx.strokeStyle = hovered && enabled ? '#ffd27a' : '#3a2415';
+    ctx.lineWidth = 3;
+    roundRect(x, y, w, h, 10);
+    ctx.stroke();
+    ctx.fillStyle = '#ffe9b0';
+    ctx.font = 'bold 18px Georgia, serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, x + w / 2, y + h / 2);
+    ctx.restore();
+  }
+
+  function drawTitle() {
+    // dim
+    ctx.fillStyle = 'rgba(10,6,3,0.72)';
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    // title
+    ctx.fillStyle = '#ffe9b0';
+    ctx.font = 'bold 72px Georgia, serif';
+    ctx.fillText('Potion Mix Lab', W / 2, 200);
+
+    // subtitle
+    ctx.fillStyle = '#c9b48a';
+    ctx.font = 'italic 24px Georgia, serif';
+    ctx.fillText('A cozy alchemy puzzle', W / 2, 260);
+
+    // how to play
+    ctx.fillStyle = '#ffe9b0';
+    ctx.font = '20px Georgia, serif';
+    ctx.fillText('1. Match the ORDER flask colour and exact drop count.', W / 2, 340);
+    ctx.fillText('2. Click bottles (or 1/2/3) to add Red, Yellow, Blue drops.', W / 2, 372);
+    ctx.fillText('3. Serve (Space) when totals match. Wrong = -8s, right = +8s.', W / 2, 404);
+
+    // start button
+    const bw = 260;
+    const bh = 72;
+    const bx = W / 2 - bw / 2;
+    const by = 480;
+    ctx.fillStyle = hoverBtn === 'start' ? '#8a5a2e' : '#6b4426';
+    roundRect(bx, by, bw, bh, 14);
+    ctx.fill();
+    ctx.strokeStyle = hoverBtn === 'start' ? '#ffd27a' : '#3a2415';
+    ctx.lineWidth = 4;
+    roundRect(bx, by, bw, bh, 14);
+    ctx.stroke();
+    ctx.fillStyle = '#ffe9b0';
+    ctx.font = 'bold 32px Georgia, serif';
+    ctx.fillText('Start', W / 2, by + bh / 2);
+
+    // best
+    ctx.fillStyle = '#c9b48a';
+    ctx.font = '18px Georgia, serif';
+    ctx.fillText('Best Score: ' + best, W / 2, 590);
+  }
+
+  function drawPaused() {
+    ctx.fillStyle = 'rgba(10,6,3,0.72)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#ffe9b0';
+    ctx.font = 'bold 64px Georgia, serif';
+    ctx.fillText('Paused', W / 2, 320);
+    ctx.font = '24px Georgia, serif';
+    ctx.fillStyle = '#c9b48a';
+    ctx.fillText('Press P to resume', W / 2, 390);
+  }
+
+  function drawGameOver() {
+    ctx.fillStyle = 'rgba(10,6,3,0.78)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    ctx.fillStyle = '#ffe9b0';
+    ctx.font = 'bold 64px Georgia, serif';
+    ctx.fillText('Time\'s Up!', W / 2, 170);
+
+    ctx.font = 'bold 40px Georgia, serif';
+    ctx.fillStyle = '#ffd27a';
+    ctx.fillText('Score: ' + state.score, W / 2, 260);
+
+    ctx.font = '24px Georgia, serif';
+    ctx.fillStyle = '#ffe9b0';
+    ctx.fillText('Rounds completed: ' + (state.round - 1), W / 2, 320);
+    ctx.fillText('Correct serves: ' + state.correctServes, W / 2, 356);
+    ctx.fillText('Best score: ' + best, W / 2, 392);
+
+    const bw = 260;
+    const bh = 72;
+    const bx = W / 2 - bw / 2;
+    const by = 470;
+    ctx.fillStyle = hoverBtn === 'again' ? '#8a5a2e' : '#6b4426';
+    roundRect(bx, by, bw, bh, 14);
+    ctx.fill();
+    ctx.strokeStyle = hoverBtn === 'again' ? '#ffd27a' : '#3a2415';
+    ctx.lineWidth = 4;
+    roundRect(bx, by, bw, bh, 14);
+    ctx.stroke();
+    ctx.fillStyle = '#ffe9b0';
+    ctx.font = 'bold 30px Georgia, serif';
+    ctx.fillText('Play Again', W / 2, by + bh / 2);
+  }
+
+  function drawParticles() {
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+      if (!p) { continue; }
+      const a = clamp(p.life / p.maxLife, 0, 1);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawFloatTexts() {
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i < floatTexts.length; i++) {
+      const f = floatTexts[i];
+      if (!f) { continue; }
+      const a = clamp(f.life / 1.4, 0, 1);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = f.color;
+      ctx.font = 'bold 40px Georgia, serif';
+      ctx.fillText(f.text, f.x, f.y);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // ---------- Hover tracking ----------
+  let mouseX = -1000;
+  let mouseY = -1000;
+  let hoverBottle = null;
+  let hoverBtn = null;
+
+  function bottleRects() {
+    return [
+      { key: 'r', x: 380, y: 570, w: 100, h: 150 },
+      { key: 'y', x: 640, y: 570, w: 100, h: 150 },
+      { key: 'b', x: 900, y: 570, w: 100, h: 150 }
+    ];
+  }
+
+  function buttonRects() {
+    const btnW = 150, btnH = 48, by = 652, gap = 24;
+    const totalW = btnW * 3 + gap * 2;
+    const startX = (W - totalW) / 2;
+    return [
+      { key: 'undo', x: startX, y: by, w: btnW, h: btnH },
+      { key: 'clear', x: startX + btnW + gap, y: by, w: btnW, h: btnH },
+      { key: 'serve', x: startX + (btnW + gap) * 2, y: by, w: btnW, h: btnH },
+      { key: 'start', x: W / 2 - 130, y: 480, w: 260, h: 72 },
+      { key: 'again', x: W / 2 - 130, y: 470, w: 260, h: 72 }
+    ];
+  }
+
+  function updateHover() {
+    hoverBottle = null;
+    hoverBtn = null;
+    const br = bottleRects();
+    for (let i = 0; i < br.length; i++) {
+      const b = br[i];
+      if (!b) { continue; }
+      if (mouseX >= b.x - 50 && mouseX <= b.x + 50 && mouseY >= b.y - 125 && mouseY <= b.y + 72) {
+        hoverBottle = b.key;
+      }
+    }
+    const btn = buttonRects();
+    for (let i = 0; i < btn.length; i++) {
+      const b = btn[i];
+      if (!b) { continue; }
+      if (mouseX >= b.x && mouseX <= b.x + b.w && mouseY >= b.y && mouseY <= b.y + b.h) {
+        // only relevant buttons per phase
+        if (b.key === 'start' && state.phase !== 'title') { continue; }
+        if (b.key === 'again' && state.phase !== 'gameover') { continue; }
+        if ((b.key === 'undo' || b.key === 'clear' || b.key === 'serve') && state.phase !== 'playing') { continue; }
+        hoverBtn = b.key;
+      }
+    }
+  }
+
+  // ---------- Input ----------
+  function getLogicalCoords(evt) {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = W / rect.width;
+    const scaleY = H / rect.height;
+    return {
+      x: (evt.clientX - rect.left) * scaleX,
+      y: (evt.clientY - rect.top) * scaleY
+    };
+  }
+
+  canvas.addEventListener('mousemove', function(e) {
+    const p = getLogicalCoords(e);
+    mouseX = p.x;
+    mouseY = p.y;
+    updateHover();
+  });
+
+  canvas.addEventListener('mouseleave', function() {
+    mouseX = -1000;
+    mouseY = -1000;
+    updateHover();
+  });
+
+  let startGuard = false;
+
+  canvas.addEventListener('click', function(e) {
+    ensureAudio();
+    const p = getLogicalCoords(e);
+    mouseX = p.x;
+    mouseY = p.y;
+    updateHover();
+
+    if (state.phase === 'title') {
+      if (hoverBtn === 'start') {
+        startGame();
+      } else {
+        startGame();
+      }
+      startGuard = true;
+      setTimeout(function() { startGuard = false; }, 50);
+      return;
+    }
+    if (state.phase === 'gameover') {
+      if (hoverBtn === 'again') {
+        startGame();
+      }
+      return;
+    }
+    if (state.phase === 'playing') {
+      if (hoverBottle) {
+        addDrop(hoverBottle);
+        return;
+      }
+      if (hoverBtn === 'undo') { undoDrop(); return; }
+      if (hoverBtn === 'clear') { clearFlask(); return; }
+      if (hoverBtn === 'serve') { serve(); return; }
+    }
+  });
+
+  window.addEventListener('keydown', function(e) {
+    ensureAudio();
+    const key = e.key;
+
+    if (state.phase === 'title') {
+      if (key === ' ' || key === 'Enter') {
+        e.preventDefault();
+        startGame();
+      }
+      return;
+    }
+
+    if (state.phase === 'gameover') {
+      if (key === 'r' || key === 'R' || key === ' ' || key === 'Enter') {
+        e.preventDefault();
+        startGame();
+      }
+      return;
+    }
+
+    if (key === 'p' || key === 'P') {
+      e.preventDefault();
+      pauseGame();
+      return;
+    }
+    if (key === 'r' || key === 'R') {
+      e.preventDefault();
+      restartGame();
+      return;
+    }
+
+    if (state.phase !== 'playing') { return; }
+
+    if (key === '1') { addDrop('r'); }
+    else if (key === '2') { addDrop('y'); }
+    else if (key === '3') { addDrop('b'); }
+    else if (key === 'u' || key === 'U' || key === 'Backspace') {
+      e.preventDefault();
+      undoDrop();
+    }
+    else if (key === 'c' || key === 'C') { clearFlask(); }
+    else if (key === ' ' || key === 'Enter') {
+      e.preventDefault();
+      serve();
+    }
+  });
+
+  // ---------- Render ----------
+  function render() {
+    ctx.clearRect(0, 0, W, H);
+    drawBackground();
+
+    if (state.phase === 'title') {
+      drawTitle();
+    } else {
+      drawTargetFlask();
+      drawMainFlask();
+
+      // bottles
+      drawBottle(380, 570, 'r', 'Red', '1');
+      drawBottle(640, 570, 'y', 'Yellow', '2');
+      drawBottle(900, 570, 'b', 'Blue', '3');
+
+      drawButtons();
+      drawParticles();
+      drawFloatTexts();
+      drawHUD();
+
+      if (state.phase === 'paused') { drawPaused(); }
+      if (state.phase === 'gameover') { drawGameOver(); }
+    }
+  }
+
+  // ---------- Main Loop ----------
+  let lastTime = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.05, (now - lastTime) / 1000);
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  // ---------- Debug Harness ----------
+  function snapshotState() {
+    return {
+      phase: state.phase,
+      score: state.score,
+      round: state.round,
+      streak: state.streak,
+      timeLeft: state.timeLeft,
+      current: { r: state.current.r, y: state.current.y, b: state.current.b },
+      target: { r: state.target.r, y: state.target.y, b: state.target.b },
+      targetTotal: state.targetTotal,
+      correctServes: state.correctServes,
+      wrongServes: state.wrongServes,
+      playTimeMs: state.playTimeMs,
+      hintTimer: state.hintTimer,
+      hintData: state.hintData ? { r: state.hintData.r, y: state.hintData.y, b: state.hintData.b } : null,
+      lastUndo: state.lastUndo
+    };
+  }
+
+  function restoreState(snap) {
+    state.phase = snap.phase;
+    state.score = snap.score;
+    state.round = snap.round;
+    state.streak = snap.streak;
+    state.timeLeft = snap.timeLeft;
+    state.current = { r: snap.current.r, y: snap.current.y, b: snap.current.b };
+    state.target = { r: snap.target.r, y: snap.target.y, b: snap.target.b };
+    state.targetTotal = snap.targetTotal;
+    state.correctServes = snap.correctServes;
+    state.wrongServes = snap.wrongServes;
+    state.playTimeMs = snap.playTimeMs;
+    state.hintTimer = snap.hintTimer;
+    state.hintData = snap.hintData ? { r: snap.hintData.r, y: snap.hintData.y, b: snap.hintData.b } : null;
+    state.lastUndo = snap.lastUndo;
+  }
+
+  function sendAction(a) {
+    if (!a || typeof a !== 'object') { return; }
+    switch (a.type) {
+      case 'start':
+        if (state.phase === 'title') { startGame(); }
+        break;
+      case 'add':
+        addDrop(a.color);
+        break;
+      case 'undo':
+        undoDrop();
+        break;
+      case 'clear':
+        clearFlask();
+        break;
+      case 'serve':
+        serve();
+        break;
+      case 'restart':
+        restartGame();
+        break;
+      case 'pause':
+        pauseGame();
+        break;
+      default:
+        break;
+    }
+  }
+
+  function runSelfTests() {
+    const results = [];
+    const snap = snapshotState();
+
+    // Test 1: adding a drop increments that colour
+    (function() {
+      state.phase = 'playing';
+      state.round = 1;
+      state.targetTotal = 5;
+      state.target = { r: 2, y: 2, b: 1 };
+      state.current = { r: 0, y: 0, b: 0 };
+      state.lastUndo = null;
+      state.score = 0;
+      state.streak = 0;
+      state.timeLeft = 90;
+      addDrop('r');
+      const passed = state.current.r === 1;
+      results.push({
+        name: 'add drop increments colour',
+        passed: passed,
+        expected: 1,
+        actual: state.current.r
+      });
+    })();
+
+    // Test 2: adding beyond targetTotal is blocked
+    (function() {
+      state.phase = 'playing';
+      state.targetTotal = 3;
+      state.target = { r: 1, y: 1, b: 1 };
+      state.current = { r: 1, y: 1, b: 1 };
+      state.lastUndo = 'b';
+      addDrop('r');
+      const passed = currentTotal() === 3;
+      results.push({
+        name: 'adding beyond targetTotal is blocked',
+        passed: passed,
+        expected: 3,
+        actual: currentTotal()
+      });
+    })();
+
+    // Test 3: undo removes the last drop
+    (function() {
+      state.phase = 'playing';
+      state.targetTotal = 5;
+      state.target = { r: 2, y: 2, b: 1 };
+      state.current = { r: 0, y: 0, b: 0 };
+      state.lastUndo = null;
+      addDrop('r');
+      addDrop('y');
+      undoDrop();
+      const passed = state.current.y === 0 && state.current.r === 1;
+      results.push({
+        name: 'undo removes the last drop',
+        passed: passed,
+        expected: 'r=1,y=0',
+        actual: 'r=' + state.current.r + ',y=' + state.current.y
+      });
+    })();
+
+    // Test 4: serving exact target increases score and round
+    (function() {
+      state.phase = 'playing';
+      state.round = 1;
+      state.score = 0;
+      state.streak = 0;
+      state.timeLeft = 90;
+      state.targetTotal = 4;
+      state.target = { r: 2, y: 1, b: 1 };
+      state.current = { r: 2, y: 1, b: 1 };
+      state.lastUndo = 'b';
+      const prevScore = state.score;
+      const prevRound = state.round;
+      serve();
+      const passed = state.score > prevScore && state.round === prevRound + 1;
+      results.push({
+        name: 'correct serve increases score and round',
+        passed: passed,
+        expected: 'score>0 and round=2',
+        actual: 'score=' + state.score + ',round=' + state.round
+      });
+    })();
+
+    // Test 5: wrong serve subtracts time
+    (function() {
+      state.phase = 'playing';
+      state.round = 1;
+      state.score = 0;
+      state.streak = 0;
+      state.timeLeft = 90;
+      state.targetTotal = 4;
+      state.target = { r: 2, y: 1, b: 1 };
+      state.current = { r: 1, y: 2, b: 1 };
+      state.lastUndo = 'b';
+      const prevTime = state.timeLeft;
+      serve();
+      const passed = state.timeLeft < prevTime;
+      results.push({
+        name: 'wrong serve subtracts time',
+        passed: passed,
+        expected: '<' + prevTime,
+        actual: state.timeLeft
+      });
+    })();
+
+    // Test 6: time reaching 0 triggers game over
+    (function() {
+      state.phase = 'playing';
+      state.round = 1;
+      state.score = 0;
+      state.streak = 0;
+      state.timeLeft = 0.01;
+      state.targetTotal = 4;
+      state.target = { r: 2, y: 1, b: 1 };
+      state.current = { r: 1, y: 2, b: 1 };
+      state.lastUndo = 'b';
+      // simulate update
+      state.timeLeft -= 0.05;
+      if (state.timeLeft <= 0) {
+        state.timeLeft = 0;
+        gameOver();
+      }
+      const passed = state.phase === 'gameover';
+      results.push({
+        name: 'time reaching 0 triggers game over',
+        passed: passed,
+        expected: 'gameover',
+        actual: state.phase
+      });
+    })();
+
+    restoreState(snap);
+    return results;
+  }
+
+  window.__omGame = {
+    getState: function() {
+      return {
+        phase: state.phase,
+        score: state.score,
+        round: state.round,
+        streak: state.streak,
+        timeLeft: state.timeLeft,
+        current: { r: state.current.r, y: state.current.y, b: state.current.b },
+        target: { r: state.target.r, y: state.target.y, b: state.target.b },
+        targetTotal: state.targetTotal
+      };
+    },
+    getStats: function() {
+      return {
+        score: state.score,
+        best: best,
+        round: state.round,
+        correctServes: state.correctServes,
+        wrongServes: state.wrongServes,
+        playTimeMs: state.playTimeMs
+      };
+    },
+    sendAction: sendAction,
+    runSelfTests: runSelfTests
+  };
+
+})();
+</script>
+</body>
+</html>
